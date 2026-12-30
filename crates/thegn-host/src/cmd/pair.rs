@@ -652,20 +652,20 @@ fn invitation_endpoint(
     Ok((iroh::EndpointAddr::from_parts(id, addrs), policy))
 }
 
-/// Printed with every `--qr` code: a phone that scans it gets none of the
-/// `device_kind = "phone"` restrictions that `redeem` applies.
+/// Printed with every `pair direct new --qr` code: a phone that scans it gets
+/// none of the `device_kind = "phone"` restrictions that `redeem` applies.
+/// `pair phone` must not print it: those codes are restricted.
 #[cfg(feature = "iroh")]
 const QR_UNRESTRICTED_WARNING: &str = "warning: this is an ordinary control token, \
 not a restricted phone token — no worktree fence, endpoint binding or idle expiry; \
 it keeps its scopes until `thegn pair revoke`";
 
-/// Print the one-line warnings, then the QR block. On a terminal each line is
+/// Print the one-time code warning, then the QR block. On a terminal each line is
 /// drawn white on black so lit glyphs read as light modules on any theme.
 #[cfg(feature = "iroh")]
 fn print_qr(block: &str) {
     use std::io::IsTerminal as _;
     let tty = std::io::stdout().is_terminal();
-    outln!("{QR_UNRESTRICTED_WARNING}");
     outln!("warning: this QR holds a one-time pairing code — do not screenshot or share it");
     for line in block.lines() {
         if tty {
@@ -860,6 +860,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
             );
             outln!("{}", safe_terminal_text(&line));
             if let Some(block) = &prepared.qr {
+                outln!("{QR_UNRESTRICTED_WARNING}");
                 print_qr(block);
             }
         }

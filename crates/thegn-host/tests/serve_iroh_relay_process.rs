@@ -646,6 +646,9 @@ fn pair_phone_prints_a_qr_code_and_no_http_link() {
         );
     }
     assert!(stdout.contains("one-time pairing code"), "{stdout}");
+    assert!(stdout.contains("thegn pair approve <id>"), "{stdout}");
+    // That warning belongs to `pair direct new --qr`; a phone code is restricted.
+    assert!(!stdout.contains("ordinary control token"), "{stdout}");
     assert!(stdout.contains('█'), "{stdout}");
 }
 
@@ -719,13 +722,7 @@ impl Fixture {
         let stderr = std::fs::File::create(self.stderr_path()).unwrap();
         let mut command = self.base();
         command
-            .args([
-                "serve",
-                "--bind",
-                "127.0.0.1:0",
-                iroh_flag,
-                "--no-pair-url",
-            ])
+            .args(["serve", "--bind", "127.0.0.1:0", iroh_flag, "--no-pair-url"])
             .stdout(Stdio::piped())
             .stderr(stderr);
         command
@@ -831,12 +828,7 @@ async fn serve_stays_up_degraded_when_the_relay_is_unreachable_at_startup() {
 
     // Probe during the relay wait: both answers must arrive before serve gives
     // up on the relay.
-    let health_line = read_until(
-        &line_rx,
-        &mut lines,
-        "health probe listening on ",
-        &fixture,
-    );
+    let health_line = read_until(&line_rx, &mut lines, "health probe listening on ", &fixture);
     let health = health_address(&health_line);
     let http = http_client();
     let (live, _) = probe(&http, health, "/health").await;
@@ -934,12 +926,7 @@ async fn ready_stays_503_in_direct_mode_when_the_iroh_identity_fails_to_load() {
     };
     let (line_rx, reader) = read_lines(&mut child);
     let mut lines = Vec::<String>::new();
-    let health_line = read_until(
-        &line_rx,
-        &mut lines,
-        "health probe listening on ",
-        &fixture,
-    );
+    let health_line = read_until(&line_rx, &mut lines, "health probe listening on ", &fixture);
     let health = health_address(&health_line);
     let http = http_client();
     let (status, ready) = probe(&http, health, "/ready").await;
