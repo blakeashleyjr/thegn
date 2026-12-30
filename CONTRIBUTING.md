@@ -214,14 +214,17 @@ repo_path = "/absolute/path/to/thegn"  # your main checkout, not a linked worktr
 
 [project.thegn.merge_queue]
 regenerate_paths = ["config/config.toml.example"]
-regenerate_command = "python3 scripts/gen_config_example.py"
+regenerate_command = "bash scripts/fold_regenerate.sh"
 ```
 
 `regenerate_paths` replaces the default lockfile list, so with this snippet a
-lockfile conflict still defers. To regenerate lockfiles too, list them here
-**and** chain the command that rebuilds them with `&&`: one command serves every
-listed path, and each conflicted path starts from the incoming side, so a listed
-lockfile that nothing rebuilds would land stale.
+lockfile conflict still defers. The script also rebuilds `Cargo.lock` files and
+the control snapshot, `docs/api/control-v1.json`. To use those routes, add their
+paths as shown in
+[Regenerating generated files](docs/help/merge-queue.md#regenerating-generated-files);
+the snapshot route compiles `thegn-svc`, so list it only where heavy builds are
+allowed. Before listing any other path, add a route for it to the script: an
+unknown path fails the command and the branch defers.
 
 ### Early integration of dependent branches
 

@@ -1027,9 +1027,10 @@ fn strip_tree(repo_root: &Path, tree: &str, strip_paths: &[String]) -> Result<St
 
 /// Resolve a regenerable-only merge by replaying it in a throwaway worktree:
 /// merge `theirs` onto `ours`, take the incoming side of each regenerate path,
-/// run `regenerate_command` to rebuild them, and write the merged tree. Returns
-/// the written tree oid, or `None` if anything fails (caller falls back to
-/// deferring). Never leaves a worktree behind.
+/// run `regenerate_command` to rebuild them, and write the merged tree. The
+/// command sees the conflict set as `THEGN_REGENERATE_PATHS` (newline-separated
+/// repo-relative paths). Returns the written tree oid, or `None` if anything
+/// fails (caller falls back to deferring). Never leaves a worktree behind.
 // off-loop: the fold runs from the CLI (`thegn integrate`) or from
 // spawn_fold's spawn_blocking (see the module doc) — never on the loop.
 #[expect(clippy::disallowed_methods)]
@@ -1137,6 +1138,7 @@ fn regenerate_merge(
         // Rebuild the regenerate artifacts from the merged manifests.
         scratch.verify().ok()?;
         use std::process::Stdio;
+        let paths_env = conflict_paths.join("\n");
         // A sealed gate runs the repo-influenced regeneration in the sandbox
         // too; a resolve or entry error defers the branch, never a host run.
         let (mut command, _env_file) =
@@ -1151,7 +1153,10 @@ fn regenerate_merge(
                         repo_root,
                         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
                     )?;
-                    let env = [("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())];
+                    let env = [
+                        ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()),
+                        ("THEGN_REGENERATE_PATHS".to_owned(), paths_env.clone()),
+                    ];
                     match crate::gate_sandbox::sealed_argv(
                         &spec,
                         &tmp,
@@ -1180,7 +1185,8 @@ fn regenerate_merge(
         command
             .current_dir(&tmp)
             .stdin(Stdio::null())
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("THEGN_REGENERATE_PATHS", &paths_env);
         let (status, log) = match run_driver_command(command, timeout) {
             DriverRun::Completed { status, log } => (status, log),
             DriverRun::Failed { reason, log } => {
@@ -7123,6 +7129,77 @@ mod tests {
         assert_eq!(repo.out(&["show", "main:Cargo.lock"]), "regenerated");
         let files = repo.out(&["ls-tree", "-r", "--name-only", "main"]);
         assert!(files.contains("a.txt"), "{files}");
+    }
+
+    #[test]
+    fn snapshot_only_conflict_lands_through_regenerate_command() {
+        let repo = Repo::new("regen-snapshot");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        let snapshot = "docs/api/control-v1.json";
+        std::fs::create_dir_all(repo.dir.join("docs/api")).unwrap();
+        repo.commit(snapshot, "base\n", "c0 snapshot");
+        repo.feature("b1", snapshot, "b1\n");
+        repo.commit(snapshot, "mainline\n", "main snapshot");
+        let mut c = cfg("true");
+        c.regenerate_paths = vec![snapshot.into()];
+        // The guard fails the command, and so defers b1, when the conflict set
+        // does not arrive.
+        c.regenerate_command = format!(
+            "[ \"$THEGN_REGENERATE_PATHS\" = {snapshot} ] && printf '{{}}\\n' > {snapshot}"
+        );
+
+        let report = run_fold(&c, &repo.dir, repo.branch_set()).unwrap();
+        assert!(report.advanced, "the snapshot conflict should land");
+        assert_eq!(
+            report
+                .landed
+                .iter()
+                .map(|l| l.branch.as_str())
+                .collect::<Vec<_>>(),
+            ["b1"]
+        );
+        assert!(report.deferred.is_empty());
+        assert_eq!(repo.out(&["show", &format!("main:{snapshot}")]), "{}");
+    }
+
+    #[test]
+    fn regenerate_command_receives_every_conflicted_path() {
+        let repo = Repo::new("regen-conflict-set");
+        if !repo.history_supported_or_refused() {
+            return;
+        }
+        let paths = ["Cargo.lock", "gen.json"];
+        for path in paths {
+            repo.commit(path, "base\n", "seed");
+        }
+        repo.feature_multi(
+            "b1",
+            &[
+                ("Cargo.lock", "b1\n", "b1 lock"),
+                ("gen.json", "b1\n", "b1 gen"),
+            ],
+        );
+        for path in paths {
+            repo.commit(path, "mainline\n", "main change");
+        }
+
+        let tree = regenerate_merge(
+            &repo.dir,
+            &repo.out(&["rev-parse", "main"]),
+            &repo.out(&["rev-parse", "b1"]),
+            &paths.map(String::from),
+            "printf '%s' \"$THEGN_REGENERATE_PATHS\" > Cargo.lock",
+            DRIVER_SUBPROCESS_TIMEOUT,
+            &[],
+            thegn_core::config::GateSandbox::Off,
+        )
+        .expect("the regeneration should succeed");
+        assert_eq!(
+            repo.out(&["show", &format!("{tree}:Cargo.lock")]),
+            "Cargo.lock\ngen.json"
+        );
     }
 
     #[test]

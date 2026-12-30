@@ -286,6 +286,35 @@ handling. Each accepted regeneration prints one audit line: “merge
 queue: regenerated <paths> (approved outputs: exactly the conflict set) with
 command `<command>` (timeout Ns) -> tree <oid>”.
 
+### Regenerating generated files
+
+The same path rebuilds any generated file, not only lockfiles.
+`regenerate_command` runs in the throwaway merge worktree and sees the
+conflicted paths in `THEGN_REGENERATE_PATHS`, one repo-relative path per line, so
+one script can route each path to its generator. The thegn repository uses
+`scripts/fold_regenerate.sh` this way, set in your own config:
+
+```toml
+[project.thegn]
+repo_path = "/absolute/path/to/thegn"  # your main checkout, not a linked worktree
+
+[project.thegn.merge_queue]
+regenerate_paths = ["**/Cargo.lock", "docs/api/control-v1.json", "config/config.toml.example"]
+regenerate_command = "bash scripts/fold_regenerate.sh"
+```
+
+If you already have a bound `[project.thegn]` block, add only the `merge_queue`
+table; an unbound block is refused, which turns the queue and auto-landing off.
+
+The list replaces the default lockfile list, so name the lockfiles again.
+
+The `docs/api/control-v1.json` route compiles `thegn-svc`. Enable it only on a
+machine where heavy builds are allowed, with a warm `CARGO_TARGET_DIR`. With
+`gate_sandbox = "sealed"` the command has no network and cannot write to a
+target directory outside the merge worktree, so that build starts cold or fails.
+A failed command, or one that runs longer than 10 minutes, falls back to the
+usual conflict handling.
+
 ## After it lands
 
 Every landing records where it came from. **Integrate** records both the gated
