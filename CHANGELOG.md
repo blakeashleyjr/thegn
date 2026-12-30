@@ -13,6 +13,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Changed
 
+- Release builds now fail when THIRD_PARTY_NOTICES.md is out of date with Cargo.lock.
 - GUI: control requests are built from typed `thegn-client` routes.
 
 - Lead footer: the needs-you hint now names the `lead-approvals` chord (`Alt I`) instead of `y/n`, which only worked inside Notifications. The chord and the approvals chip open every repo's pending approvals with row mode on.

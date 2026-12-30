@@ -2110,7 +2110,7 @@ test-the429:
 test-the3201:
     python3 -B test/the3201_pre_push_guard.py
 
-# Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --locked --offline`
+# Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --all-features --locked --offline`
 # (commit the result; the release workflow copies it into the release assets).
 third-party-notices:
     python3 -B scripts/third_party_notices.py
@@ -2122,7 +2122,8 @@ third-party-notices-from-lock:
     python3 -B scripts/third_party_notices.py --from-lock
 
 # Fail when THIRD_PARTY_NOTICES.md is stale against Cargo.lock (needs cargo and a warm
-# registry cache; not part of `just test`).
+# registry cache). Not part of `just test`; the nightly deps-audit job runs it, and the
+# release workflow's completions job runs the same check on the admitted commit.
 third-party-notices-check:
     python3 -B scripts/third_party_notices.py --check
 

@@ -423,7 +423,7 @@ See [CHANGELOG.md](CHANGELOG.md).
 ## Public-alpha release rehearsal checklist
 
 - [ ] Version bumped and `CHANGELOG.md` has a dated release heading.
-- [ ] `just third-party-notices` regenerated the notices, `just third-party-notices-check` reports them up to date, and `just test-third-party-notices` is green.
+- [ ] `just third-party-notices` regenerated the notices, `just third-party-notices-check` reports them up to date, and `just test-third-party-notices` is green. The `release` workflow's `completions` job repeats the check on the admitted commit, so a stale file fails the run before upload.
 - [ ] `just nix-build-full`, `just release-artifacts v<version>`, and `just release-verify v<version>` are green.
 - [ ] The `release` workflow run is green end to end, including `verify-manifest`.
 - [ ] The draft has the exact asset set, including `SHA256SUMS` and `thegn-<tag>-THIRD_PARTY_NOTICES.md`.
