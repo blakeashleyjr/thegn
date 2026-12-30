@@ -26,9 +26,10 @@ dotfiles, atuin or home-closure steps. The create body MUST NOT carry secrets.
 
 ### Requirement: Keep-alive only while a bridge is live
 
-thegn SHALL extend a Vercel session timeout only from a live `vercel-exec`
-bridge process, capped by the lifetime ceiling, and MUST NOT run any timer or
-wake source otherwise. A plan-ceiling refusal SHALL suppress further extension
+thegn SHALL extend a Vercel session timeout only from a live interactive
+`vercel-exec` bridge process or a running provisioning exec, capped by the lifetime ceiling, and MUST NOT run any timer or
+wake source otherwise. A capture-mode exec MUST NOT extend the session,
+however long it runs. A plan-ceiling refusal SHALL suppress further extension
 attempts for that session and SHALL warn once for that session. A replacement
 session SHALL be eligible for extension again. If extend reports the session
 gone (HTTP 404 or 410), a running exec SHALL end with that error. Other 4xx
@@ -38,6 +39,16 @@ responses SHALL stop extending with one warning.
 
 - **WHEN** no bridge is live
 - **THEN** the session times out and stops and thegn performs no network call
+
+#### Scenario: Slow capture read
+
+- **WHEN** a git or fs read in a new process outlasts the keep-alive interval
+- **THEN** thegn sends no extend request
+
+#### Scenario: Long provisioning exec
+
+- **WHEN** a provisioning exec is running and under 10 minutes of the session remain at a check
+- **THEN** thegn extends the session once for that check
 
 ### Requirement: Reads never resume a stopped sandbox
 

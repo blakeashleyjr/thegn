@@ -143,11 +143,15 @@ branch fast-forwards. See [[sandboxing]].
 - **Exec ceiling.** One exec request may run for up to 31 minutes; the
   facade's outer deadline governs. A stream that ends with no command exit is
   an error: "vercel: run command ended without an exit status".
-- **Exec keep-alive.** While a command runs, the exec checks the session once
-  at the start and then every 5 minutes (`EXTEND_CHECK_SECS`) and extends it
-  when it is due, so a long command is not cut off by the 30 minute session
-  timeout. The lifetime ceiling still bounds it. A failed or timed-out check
-  is logged at debug level and does not fail the exec. If the extend reports
+- **Exec keep-alive.** While a provisioning command runs, the exec checks the
+  session every 5 minutes (`EXTEND_CHECK_SECS`) and extends it when it is due.
+  It also checks at the start when under 10 minutes remain or the expiry is
+  unknown. The expiry comes from the session's start time and timeout when
+  Vercel reports both. A background git or file read never checks or extends
+  the session, however slow it is. This way a long provisioning command is not
+  cut off by the 30 minute session timeout. The lifetime ceiling still bounds
+  it. A failed or timed-out check is logged at debug level and does not fail
+  the exec. If the extend reports
   the session gone (HTTP 404 or 410), the exec ends with that error, because
   the command can no longer finish. Other 4xx extend responses stop extending
   and produce one warning.

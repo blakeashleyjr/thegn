@@ -580,6 +580,7 @@ pub(super) fn view(name: &str, status: SessionStatus, session: Option<&str>) -> 
         vcpus: Some(2),
         region: Some("iad1".into()),
         created_at_ms: Some(1_700_000_000_000),
+        expires_at_ms: None,
         tags: BTreeMap::new(),
         cwd: None,
     }
@@ -1272,7 +1273,7 @@ async fn run_exec_extends_the_session_during_a_long_command() {
     let p = VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
         .expect("test provider admits its spec");
     let task = tokio::spawn(async move {
-        p.run_exec(NAME, &["true".to_string()], None, &[], Wake::Never)
+        p.run_exec(NAME, &["true".to_string()], None, &[], Wake::Allow)
             .await
     });
     tokio::task::yield_now().await;
@@ -1280,7 +1281,140 @@ async fn run_exec_extends_the_session_during_a_long_command() {
 
     let (code, _) = task.await.unwrap().unwrap();
     assert_eq!(code, 0);
-    assert!(fake.count("extend") >= 1, "{:?}", fake.calls());
+    assert_eq!(fake.count("extend"), 1, "{:?}", fake.calls());
+}
+
+/// A provider with a lifetime ceiling far enough out for the fixed `view()`
+/// creation time, so only the expiry decides whether an extend is due.
+fn extendable_provider(fake: &Arc<FakeApi>, ledger: &std::path::Path) -> VercelProvider {
+    let mut test_spec = spec(2);
+    test_spec.max_lifetime_secs = 10 * 365 * 24 * 60 * 60;
+    let api: Arc<dyn Api> = fake.clone();
+    VercelProvider::with_client_for_test(test_spec, api, ledger.to_path_buf())
+        .expect("test provider admits its spec")
+}
+
+/// Every chrome read is a fresh `vercel-exec` process that knows no expiry for
+/// the session. However slow the read, it must not buy session time.
+#[tokio::test(start_paused = true)]
+async fn slow_capture_execs_from_fresh_providers_never_extend() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        view(NAME, SessionStatus::Running, Some("sess_1")),
+    );
+    // Longer than two check intervals, so a delayed first check is caught too.
+    *fake.run_delay.lock().unwrap() = Some(Duration::from_secs(policy::EXTEND_CHECK_SECS * 2 + 1));
+
+    for _ in 0..10 {
+        let (code, _) = extendable_provider(&fake, ledger.path())
+            .run_exec(NAME, &["true".to_string()], None, &[], Wake::Never)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+    }
+    assert_eq!(fake.count("run"), 10);
+    assert_eq!(fake.count("extend"), 0, "{:?}", fake.calls());
+    assert_eq!(fake.count("get"), 10, "one session lookup per read");
+}
+
+/// A session whose reported expiry is far off is not extended or even checked
+/// at the start of an exec; the first check comes one interval in.
+#[tokio::test(start_paused = true)]
+async fn provisioning_exec_on_a_fresh_session_delays_the_first_check() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        SandboxView {
+            expires_at_ms: Some(now_ms() + 25 * 60 * 1000),
+            ..view(NAME, SessionStatus::Running, Some("sess_1"))
+        },
+    );
+    let p = extendable_provider(&fake, ledger.path());
+    let argv = ["true".to_string()];
+
+    let interval = Duration::from_secs(policy::EXTEND_CHECK_SECS);
+    *fake.run_delay.lock().unwrap() = Some(interval - Duration::from_secs(1));
+    p.run_exec(NAME, &argv, None, &[], Wake::Allow)
+        .await
+        .unwrap();
+    assert_eq!(fake.count("get"), 1, "no check: {:?}", fake.calls());
+
+    *fake.run_delay.lock().unwrap() = Some(interval + Duration::from_secs(1));
+    p.run_exec(NAME, &argv, None, &[], Wake::Allow)
+        .await
+        .unwrap();
+    assert_eq!(fake.count("get"), 3, "one check: {:?}", fake.calls());
+    assert_eq!(fake.count("extend"), 0, "{:?}", fake.calls());
+}
+
+/// The delayed check still extends once the session has become due.
+#[tokio::test(start_paused = true)]
+async fn provisioning_exec_extends_once_at_the_delayed_check() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    // `now_ms` is wall-clock while tokio time is paused, so the session "ages"
+    // by rewriting the tracked expiry before the check fires.
+    fake.by_name.lock().unwrap().insert(
+        NAME.into(),
+        SandboxView {
+            expires_at_ms: Some(now_ms() + 12 * 60 * 1000),
+            ..view(NAME, SessionStatus::Running, Some("sess_1"))
+        },
+    );
+    *fake.run_delay.lock().unwrap() = Some(Duration::from_secs(policy::EXTEND_CHECK_SECS * 2 + 1));
+    let p = Arc::new(extendable_provider(&fake, ledger.path()));
+    let runner = p.clone();
+    let task = tokio::spawn(async move {
+        runner
+            .run_exec(NAME, &["true".to_string()], None, &[], Wake::Allow)
+            .await
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fake.count("run"), 1);
+    assert_eq!(fake.count("extend"), 0, "{:?}", fake.calls());
+    let aged = now_ms() + 7 * 60 * 1000;
+    fake.by_name
+        .lock()
+        .unwrap()
+        .get_mut(NAME)
+        .unwrap()
+        .expires_at_ms = Some(aged);
+    p.expiry
+        .lock()
+        .unwrap()
+        .insert(NAME.into(), ("sess_1".into(), aged));
+
+    task.await.unwrap().unwrap();
+    assert_eq!(fake.count("extend"), 1, "{:?}", fake.calls());
+}
+
+/// The reported expiry seeds the estimate and may move it later (another
+/// process extended), never earlier (a reply older than our own extend).
+#[tokio::test]
+async fn reported_expiry_only_moves_the_estimate_forward() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi::default());
+    let p = provider(&fake, ledger.path(), 2);
+    let est = || p.expiry.lock().unwrap().get(NAME).cloned().unwrap().1;
+    let base = now_ms() + 60_000;
+    p.remember_session(NAME, "sess_1", true, Some(base));
+    assert_eq!(est(), base);
+    p.remember_session(NAME, "sess_1", false, Some(base + 5));
+    assert_eq!(est(), base + 5);
+    p.remember_session(NAME, "sess_1", false, Some(base - 5));
+    assert_eq!(est(), base + 5);
+    p.remember_session(NAME, "sess_1", false, None);
+    assert_eq!(est(), base + 5);
+    // A replacement session starts over from its own report.
+    p.remember_session(NAME, "sess_2", false, Some(base - 5));
+    assert_eq!(est(), base - 5);
 }
 
 /// The plan ceiling bounds one session: after a resume (a new session id) the
@@ -1421,7 +1555,7 @@ async fn run_exec_surfaces_a_gone_session() {
     let p = VercelProvider::with_client_for_test(test_spec, api, ledger.path().into())
         .expect("test provider admits its spec");
     let task = tokio::spawn(async move {
-        p.run_exec(NAME, &["true".to_string()], None, &[], Wake::Never)
+        p.run_exec(NAME, &["true".to_string()], None, &[], Wake::Allow)
             .await
     });
     tokio::task::yield_now().await;
@@ -1780,7 +1914,7 @@ async fn run_exec_keepalive_error_never_fails_the_exec() {
 
     let p = provider(&fake, ledger.path(), 2);
     let task = tokio::spawn(async move {
-        p.run_exec(NAME, &["true".to_string()], None, &[], Wake::Never)
+        p.run_exec(NAME, &["true".to_string()], None, &[], Wake::Allow)
             .await
     });
     tokio::task::yield_now().await;
