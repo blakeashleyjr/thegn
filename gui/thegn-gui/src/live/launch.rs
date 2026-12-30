@@ -112,12 +112,7 @@ async fn by_id(
 
 /// A raw command on the daemon's host, outside any sandbox. It takes no
 /// worktree on purpose: a worktree's programs open by catalog id.
-async fn open_argv(
-    ctx: &Ctx,
-    argv: Vec<String>,
-    rows: u16,
-    cols: u16,
-) -> Result<String, String> {
+async fn open_argv(ctx: &Ctx, argv: Vec<String>, rows: u16, cols: u16) -> Result<String, String> {
     let spec = OpenSpec {
         argv,
         rows,
