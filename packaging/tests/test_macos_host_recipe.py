@@ -189,6 +189,68 @@ class MacHostRecipeTests(unittest.TestCase):
         self.assertIn("if [ \"$account_explicit\" = false ]", install)
         self.assertIn("install -m 0600 \"$rendered_config\"", install)
 
+    def run_install_with_fakes(self, *args: str, launchctl: str, security: str):
+        """Run install.sh with fake macOS tools; return the result, files left in HOME and calls."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            home = Path(tmp) / "home"
+            calls = Path(tmp) / "calls"
+            bin_dir.mkdir()
+            home.mkdir()
+            fakes = {
+                "uname": "echo Darwin",
+                "id": 'if [ "$1" = -un ]; then echo build-host-1; else echo 501; fi',
+                "launchctl": f'echo "launchctl $*" >>"$FAKE_CALLS"\n{launchctl}',
+                "security": f'echo "security $*" >>"$FAKE_CALLS"\n{security}',
+                "thegn": "exit 0",
+            }
+            for name, body in fakes.items():
+                fake = bin_dir / name
+                fake.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                fake.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "HOME": str(home),
+                "USER": "build-host-1",
+                "FAKE_CALLS": str(calls),
+            }
+            result = subprocess.run(
+                ["bash", str(RECIPE / "install.sh"), "--binary", str(bin_dir / "thegn"), *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            recorded = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+            return result, list(home.rglob("*")), recorded
+
+    def test_install_without_a_gui_session_stops_before_changing_anything(self):
+        for args in ((), ("--upgrade",)):
+            with self.subTest(args=args):
+                result, left_behind, calls = self.run_install_with_fakes(
+                    *args, launchctl="exit 113", security="exit 0"
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("no GUI login session", result.stderr)
+                self.assertIn("Screen Sharing", result.stderr)
+                self.assertIn("security unlock-keychain", result.stderr)
+                self.assertEqual(left_behind, [])
+                self.assertEqual(calls, ["launchctl print gui/501"])
+
+    def test_install_with_a_locked_keychain_stops_before_changing_anything(self):
+        result, left_behind, calls = self.run_install_with_fakes(
+            launchctl="exit 0", security='echo "User interaction is not allowed." >&2; exit 36'
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("User interaction is not allowed.", result.stderr)
+        self.assertIn("Screen Sharing", result.stderr)
+        self.assertIn("security unlock-keychain", result.stderr)
+        self.assertEqual(left_behind, [])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], "launchctl print gui/501")
+        self.assertRegex(calls[1], r"^security show-keychain-info .*/login\.keychain-db$")
+
 
 if __name__ == "__main__":
     unittest.main()
