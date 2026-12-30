@@ -747,6 +747,19 @@ openspec-setup:
 openspec-validate:
     OPENSPEC_TELEMETRY=0 DO_NOT_TRACK=1 openspec validate --all --strict
 
+# Network-backed nightly/dispatch validation of the published control API client.
+api-client-check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=target/api-client-ts
+    rm -rf "$out"
+    mkdir -p "$out"
+    nix shell --inputs-from . nixpkgs#check-jsonschema nixpkgs#openapi-generator-cli nixpkgs#typescript -c bash -c '\
+      check-jsonschema --schemafile docs/api/control/oas-3.1.schema.json docs/api/control/openapi.json && \
+      openapi-generator-cli generate -i docs/api/control/openapi.json -g typescript-fetch -o "'"$out"'" \
+        --additional-properties=supportsES6=true,typescriptThreePlus=true && \
+      tsc -p scripts/api-client/tsconfig.json'
+
 # Offline delivery truth: schema + every active OpenSpec directory + lifecycle,
 # Linear/project ownership, stale archive links, live-count prose, and the public
 # plugin/control contract projections. The fixture pass deliberately removes
@@ -801,7 +814,9 @@ agent-metrics csv:
 # These generated/runtime ratchets deliberately name their owning capability on
 # failure. They are also selected by the full workspace test below, but keeping
 # this focused preflight explicit prevents a future test-layout change from
-# silently removing contract drift detection from the normal gate.
+# silently removing contract drift detection from the normal gate. The filters
+# are `--workspace` so they reuse the `just test` build: `-p` would resolve
+# different features and recompile core and its dependents.
 contract-ratchets:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -815,15 +830,15 @@ contract-ratchets:
       fi
     }
     run_gate "plugin API schema and accepted extension points" "plugin-api / align-plugin-v03-contract" \
-      cargo nextest run -p thegn-core -E 'binary(/plugin_api_wire/)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-core) & binary(/plugin_api_wire/)'
     run_gate "control v1 generated schema" "control-plane / audit-remote-surface-map" \
-      cargo nextest run -p thegn-svc -E 'binary(/control_schema/)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-svc) & binary(/control_schema/)'
     run_gate "cross-client surface-gap ledger" "capability-catalog / audit-remote-surface-map" \
-      cargo nextest run -p thegn-core -E 'test(ratchet_pins_surface_gaps)'
+      cargo nextest run --workspace --no-tests=fail -E 'package(thegn-proto) & test(ratchet_pins_surface_gaps)'
 
 # The full gate. `lint` now runs the treefmt fail-on-change check first, so the
 # formatting gate lives there (no separate `fmt-check` stage needed here).
-ci: lint deps-audit build check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
+ci: lint deps-audit build check-cross check-cross-gate check-features check-msrv test test-doc doc-check openspec-validate coverage smoke sandbox-e2e-db term-check nix-build
     @echo "ci: all green"
 
 # The local superset: everything `ci` gates plus the full muse e2e suite (which
@@ -833,14 +848,19 @@ ci-local: ci e2e
 
 # Shared integration and pre-tag gate. Without a candidate, build one from this
 # checkout; pre-tag callers supply the release-configured candidate they built.
+# Pre-tag callers also run `serve-tcp-release` (THE-3001), the release-profile
+# process test. Batch and merge-queue callers skip it (THE-4246).
 [positional-arguments]
 release-gate *args:
     #!/usr/bin/env bash
     set -euo pipefail
     candidate="${1:-}"
+    pre_tag=0
     if [ -z "$candidate" ]; then
       CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked -p thegn-host --bin thegn --features iroh
       candidate=target/release/thegn
+    else
+      pre_tag=1
     fi
     candidate="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.getcwd()))' "$candidate")"
     case "$candidate" in
@@ -852,7 +872,9 @@ release-gate *args:
     cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
     just check-host-cross
     just _test-shell
-    just serve-tcp-release
+    if [ "$pre_tag" = 1 ]; then
+      just serve-tcp-release
+    fi
     just smoke
     just release-smoke "$candidate"
 
@@ -866,10 +888,11 @@ check-features:
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
-    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(control::iroh_session::tests::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
     cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
     cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
-    cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process --test remote_tui_outage_process
+    cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process --test pair_direct_qr_process
+    cargo nextest run -p thegn-host --features iroh --test remote_tui_outage_process
     cargo check -p tg-kit --features standalone
 
 # Offline conformance for `thegn plugin preview` and the embedded app-tab PTY conformance (build the host first: `cargo build -p thegn-host`). Not part of `ci`.
@@ -1128,6 +1151,8 @@ policy_const_paths := "crates/thegn-host/src gui/thegn-gui/src crates/thegn-svc/
 ratchets:
     python3 -B test/reqwest-provider-ratchet.py
     python3 -B test/treefmt-cache-guard.py
+    # config/config.toml.example must match its fragments in config/example/.
+    python3 -B scripts/gen_config_example.py --check
     bash test/blocking-handler-ratchet.sh
     bash test/client-caps-boundary-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
@@ -1241,14 +1266,10 @@ ratchets:
 # Rust-side platform/host-key/surface/completion/help checks and therefore
 # compiles their test targets. Keep the cheap source-only target suitable for
 # merge-fold inner loops; use this target when claiming all architecture
-# ratchets have passed.
+# ratchets have passed. One `--workspace` run, so it reuses the `just test`
+# build instead of re-resolving features per `-p` crate.
 ratchets-all: ratchets
-    cargo nextest run -p thegn-core -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-svc -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-host -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-media -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-metrics -E 'test(/ratchet/)'
-    cargo nextest run -p thegn-proc -E 'test(/ratchet/)'
+    cargo nextest run --workspace --no-tests=fail -E 'test(/ratchet/)'
 
 # No-compile tier (THE-4257): source ratchets, OpenSpec, formatting, lockfile
 # freshness. `delivery-check` is deliberately absent (calendar-dependent, see the
@@ -1394,7 +1415,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -1443,8 +1464,8 @@ test: _test-shell
 
 # THE-3001: CARGO_BIN_EXE_thegn follows the test profile, so this explicit
 # release-profile invocation proves the process test launches the release CLI.
-# THE-4133: a full release compile for one test, so it runs in `release-gate`
-# and the non-PR `check-features` CI job, not in `_test-shell` / `just test`.
+# THE-4133: keep the full release compile out of `_test-shell` / `just test`.
+# THE-4246: run it from `release-gate` only when a pre-tag candidate is supplied.
 serve-tcp-release:
     cargo nextest run --release -p thegn-host --test serve_tcp_process -E 'test(cli_serve_tcp_pairs_and_requires_a_token)'
 
@@ -1644,9 +1665,11 @@ sandbox-e2e: build
     fi
 
 
-# DB audit trail — Tier 1, no podman; always runs in CI.
+# DB audit trail — Tier 1, no podman. Only the CI `sandbox-e2e` job calls this
+# (`just test` already runs these tests in the workspace suite); `--workspace`
+# keeps the same feature resolution as that run.
 sandbox-e2e-db:
-    cargo test -p thegn-core --lib -- db::tests::container_events
+    cargo nextest run --workspace --no-tests=fail -E 'package(thegn-core) & test(/db::tests::container_events/)'
 
 # Full podman-backed suite (Tier 2). Discovers podman and exits cleanly if absent.
 sandbox-e2e-full: build
@@ -2089,7 +2112,7 @@ test-the429:
 test-the3201:
     python3 -B test/the3201_pre_push_guard.py
 
-# Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --locked --offline`
+# Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --all-features --locked --offline`
 # (commit the result; the release workflow copies it into the release assets).
 third-party-notices:
     python3 -B scripts/third_party_notices.py
@@ -2101,13 +2124,22 @@ third-party-notices-from-lock:
     python3 -B scripts/third_party_notices.py --from-lock
 
 # Fail when THIRD_PARTY_NOTICES.md is stale against Cargo.lock (needs cargo and a warm
-# registry cache; not part of `just test`).
+# registry cache). Not part of `just test`; the nightly deps-audit job runs it, and the
+# release workflow's completions job runs the same check on the admitted commit.
 third-party-notices-check:
     python3 -B scripts/third_party_notices.py --check
 
 # Hermetic test for the notices generator; pure Python, no Cargo.
 test-third-party-notices:
     python3 -B test/third_party_notices_test.py
+
+# Regenerate config/config.toml.example from config/example/*.toml (commit both).
+config-example:
+    python3 -B scripts/gen_config_example.py
+
+# Hermetic test for the config example generator; pure Python.
+test-config-example:
+    python3 -B test/gen_config_example_test.py
 
 # Install/update the native thegn host onto your PATH (standalone, non-Nix):
 # builds release artifacts, installs `tg` as the dedicated alacritty launcher,

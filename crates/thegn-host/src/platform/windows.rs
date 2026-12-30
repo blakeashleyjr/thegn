@@ -1667,7 +1667,7 @@ pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::
 }
 
 /// Register daemon console-control events synchronously before the pipe bind.
-pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Send {
+pub fn register_shutdown_signal() -> impl std::future::Future<Output = &'static str> + Send {
     let events = (
         tokio::signal::windows::ctrl_c(),
         tokio::signal::windows::ctrl_close(),
@@ -1676,12 +1676,12 @@ pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Sen
     async move {
         if let (Ok(mut ctrl_c), Ok(mut close), Ok(mut shut)) = events {
             tokio::select! {
-                _ = ctrl_c.recv() => {}
-                _ = close.recv() => {}
-                _ = shut.recv() => {}
+                _ = ctrl_c.recv() => "sigint",
+                _ = close.recv() => "sigterm",
+                _ = shut.recv() => "sigterm",
             }
         } else {
-            std::future::pending::<()>().await;
+            std::future::pending::<&'static str>().await
         }
     }
 }

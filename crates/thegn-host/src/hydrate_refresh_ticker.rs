@@ -89,6 +89,14 @@ pub(crate) fn spawn_refresh_ticker(
 ) -> RefreshTicker {
     let command = Arc::new(std::sync::Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
+    if crate::remote_mode::active() {
+        // Every tick reads this machine (git, containers, host stats).
+        return RefreshTicker {
+            command,
+            stop,
+            worker: None,
+        };
+    }
     let worker = spawn_worker_with_commands(
         Cadences::from_schedule(&schedule),
         generation,

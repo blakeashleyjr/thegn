@@ -237,6 +237,14 @@ class ReleaseSmokeRecipeTests(unittest.TestCase):
         self.assertEqual(len(commands), 1)
 
 
+def _is_release_serve_tcp(row):
+    return (
+        row[:3] == ["cargo", "nextest", "run"]
+        and "--release" in row
+        and "serve_tcp_process" in row
+    )
+
+
 @unittest.skipUnless(shutil.which("just"), "just is required to exercise recipe arguments")
 class ReleaseGateInvocationTests(unittest.TestCase):
     def _write_executable(self, path, contents):
@@ -373,23 +381,10 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         self.assertIn(["--no-default-features"], map(release_options, release_clippy))
         self.assertIn(["just", "check-host-cross"], commands)
         self.assertIn(["just", "_test-shell"], commands)
-        self.assertIn(["just", "serve-tcp-release"], commands)
-        self.assertIn(
-            [
-                "nextest",
-                "run",
-                "--release",
-                "-p",
-                "thegn-host",
-                "--test",
-                "serve_tcp_process",
-                "-E",
-                "test(cli_serve_tcp_pairs_and_requires_a_token)",
-            ],
-            cargo,
-        )
         self.assertIn(["just", "smoke"], commands)
         self.assertIn(["just", "release-gate"], commands)
+        self.assertFalse(any(_is_release_serve_tcp(row) for row in commands))
+        self.assertNotIn(["just", "serve-tcp-release"], commands)
         docker_runs = [row for row in commands if row[:2] == ["docker", "run"]]
         self.assertEqual(len(docker_runs), 2)
         self.assertTrue(any("target/release/thegn" in row for row in docker_runs))
@@ -408,6 +403,15 @@ class ReleaseGateInvocationTests(unittest.TestCase):
         self.assertIn(["just", "_test-shell"], commands)
         self.assertIn(["just", "serve-tcp-release"], commands)
         self.assertIn(["just", "smoke"], commands)
+        self.assertTrue(any(_is_release_serve_tcp(row) for row in commands))
+        self.assertLess(
+            commands.index(["just", "_test-shell"]),
+            commands.index(["just", "serve-tcp-release"]),
+        )
+        self.assertLess(
+            commands.index(["just", "serve-tcp-release"]),
+            commands.index(["just", "smoke"]),
+        )
         workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn(
             "just release-gate target/x86_64-unknown-linux-gnu/release/thegn", workflow
@@ -419,9 +423,17 @@ class ReleaseGateInvocationTests(unittest.TestCase):
 
     def test_test_shell_no_longer_runs_the_release_profile_test(self):
         # THE-4133: `just test` / pre-push must not pay for a release compile.
-        justfile = (REPO_ROOT / "justfile").read_text()
-        line = next(row for row in justfile.splitlines() if row.startswith("_test-shell:"))
-        self.assertNotIn("serve-tcp-release", line.split())
+        lines = (REPO_ROOT / "justfile").read_text().splitlines()
+        header = next(line for line in lines if line.startswith("_test-shell:"))
+        self.assertNotIn("serve-tcp-release", header.split(":", 1)[1].split())
+        self.assertTrue(any(line.startswith("serve-tcp-release:") for line in lines))
+
+    def test_pre_tag_release_serve_tcp_failure_blocks_release_gate(self):
+        result, commands = self._run_gate(
+            "release-gate", fail="nextest", candidate="target/release/thegn"
+        )
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(["just", "smoke"], commands)
 
     def test_failures_in_each_release_leg_block_both_entrypoints(self):
         for entrypoint in ("integration-check", "release-gate"):
@@ -620,7 +632,8 @@ class CheckHostCrossTests(unittest.TestCase):
     @staticmethod
     def _workflow_job(workflow, job):
         body = workflow.split(f"\n  {job}:\n", 1)[1]
-        return re.split(r"\n  [A-Za-z0-9_-]+:\n", body, maxsplit=1)[0]
+        # Keep the job's final newline: the next job may follow without a blank line.
+        return re.split(r"(?<=\n)  [A-Za-z0-9_-]+:\n", body, maxsplit=1)[0]
 
     @staticmethod
     def _job_condition(job):

@@ -1,0 +1,43 @@
+# The right accordion panel. Four top-level tabs (git/work/system/help) group
+# sections by concern; `Tab` / `Shift+Tab` cycle tabs, bare digits 1-9 jump to
+# the active tab's Nth section.
+# `sections` reorders sections across all tabs — any section left out is hidden;
+# an empty/absent list shows every section in the built-in order:
+#   Git tab:    changes · commits · branches · stash · files
+#   Work tab:   mine · attention · pr · ci · merge · issues · problems · jobs
+#               · tests · symbols
+#   System tab: notifications · logs · sandbox · hosts · environments · share
+#               · forward · telemetry · media · keys
+# "mine" is the "My Work" feed (assigned issues across all trackers +
+# review-requested/authored PRs + high-priority notifications), scoped to the
+# active repo by default ("a" widens to all repos). "attention" lists other
+# worktrees' failing CI, scoped to the active workspace ("a" widens).
+# The old "across" key still works for "attention", and "prs" / "tasks" work
+# as aliases for "pr" and "jobs".
+# Unknown keys are ignored; reloads apply live.
+[panel]
+# Plain terminal (outside a Git work tree): "hidden" keeps the panel closed,
+# "collapsed" shows it at its resting width, and "shown" opens it at half width.
+# An explicit panel toggle takes precedence for that terminal context.
+# plain_terminal = "hidden"
+# sections = ["changes", "pr", "files", "tests", "telemetry", "keys"]
+# When Esc returns focus to the center terminal from any chrome zone (sidebar,
+# panel, a bar, the drawer), snap the right panel back to its default width and
+# close the bottom file drawer. Set false to leave sizes exactly as you left them.
+# collapse_on_escape = true
+# Resting (Normal) panel width in columns (clamped 30–200; default 44). Dragging
+# the panel's left separator with the mouse adjusts and persists this too — a
+# dragged width wins over this key until the drag memory is cleared.
+# width = 44
+# Fraction of the screen the Half (first `e`) width takes (clamped 0.30–0.90;
+# default 0.5). Never narrower than the Normal width.
+# half_ratio = 0.5
+# Show a compact "Layout keys" block (split, swap, resize, zoom, move tab, break
+# pane, move pane, lock) at the bottom of the panel when there is room. The
+# chords follow your keybinds. Set false to hide it.
+# layout_hints = true
+# Fill the panel's blank rows with the keys for whatever has focus: the pane,
+# the drawer, the bars, or the panel itself. Chords follow your keybinds. Set
+# false to show only the panel's own NAVIGATE footer while it has focus.
+# context_hints = true
+

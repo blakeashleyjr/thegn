@@ -6,7 +6,7 @@ name: ci
 # Triggers and jobs:
 #   pull_request and push to main = fmt, lint, test, smoke.
 #   schedule and workflow_dispatch = all non-extras jobs; nightly also runs
-#     the x86/macOS release flood budget gate.
+#     the API client generator and x86/macOS release flood budget gate.
 #   workflow_dispatch with extras = also e2e, macos, windows,
 #     windows-artifact-smoke, and the release flood gate.
 #
@@ -41,7 +41,7 @@ name: ci
 # cargo-deny/cargo-machete + openspec + cross targets) comes from the flake.
 #
 # `just ci` locally = lint (fmt + guards + ratchets) deps-audit build
-# check-cross-gate check-features check-msrv test doc-check openspec-validate
+# check-cross check-cross-gate check-features check-msrv test doc-check openspec-validate
 # coverage smoke sandbox-e2e-db term-check nix-build — and
 # `just ci-local` adds e2e. Stages NOT in the routine gate:
 #  - security-e2e (GitHub-hosted only; required mode fails on missing prerequisites).
@@ -140,8 +140,9 @@ jobs:
     if: |-
       ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
-    # cargo-deny (advisories/licenses/dup majors) + cargo-machete; fetches the
-    # RustSec DB over the network on a cold cache.
+    # cargo-deny (advisories/licenses/dup majors) + cargo-machete +
+    # THIRD_PARTY_NOTICES.md drift; fetches the RustSec DB over the network on a
+    # cold cache.
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
     environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
     timeout-minutes: 20
@@ -155,6 +156,8 @@ jobs:
       # in the database". Discard it so the fetch is always fresh; it costs one
       # shallow clone and it is the difference between auditing and pretending to.
       - run: rm -rf target/advisory-dbs
+      # Notices drift: fetch first so `cargo metadata --offline` resolves.
+      - run: nix develop --command bash -c "cargo fetch --locked && just third-party-notices-check"
       - run: nix develop --command just deps-audit
   test:
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
@@ -286,7 +289,7 @@ jobs:
     # names this job in THEGN_CROSS_COVERED_ELSEWHERE, so it must not be opt-in.
     # (`macos` stays the opt-in native build, test and smoke job.)
     if: |-
-      ${{ github.event_name != 'pull_request' &&
+      ${{ github.event_name != 'pull_request' && github.event_name != 'push' &&
         (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
     runs-on: macos-15
     timeout-minutes: 40
@@ -311,6 +314,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/ci-setup
       - run: nix develop --command just openspec-validate
+  api-client:
+    # heavy: dispatch + nightly only; never on a pull request (see the header)
+    if: |-
+      ${{ github.event_name != 'pull_request' &&
+        (github.event_name != 'schedule' || github.repository == 'blakeashleyjr/thegn') }}
+    runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && 'self-hosted-ci' || 'github-hosted-ci' }} # yamllint disable-line rule:line-length
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/ci-setup
+      - run: nix develop --command just api-client-check
   coverage:
     # heavy: dispatch + nightly only; never on a pull request or push (see the header)
     if: |-

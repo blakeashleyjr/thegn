@@ -22,13 +22,34 @@ pub(crate) fn launch_failure() -> Option<String> {
         .clone()
 }
 
-/// None unless `crate::lead::enabled(cfg)` and not `crate::e2e_freeze::active()`.
+/// None without `[lead]` (unless the stable clamp removed it: then `disabled`)
+/// or under the e2e freeze.
 pub(crate) fn gather_local(
     cfg: &thegn_core::config::Config,
     session: &crate::session::Session,
 ) -> Option<LeadLocal> {
-    if !crate::lead::enabled(cfg) || crate::e2e_freeze::active() {
+    if crate::e2e_freeze::active() {
         return None;
+    }
+    local_facts(cfg, session, || crate::lead::clamped_off(cfg))
+}
+
+/// `gather_local` past the freeze check; `clamped_off` is consulted only
+/// without `[lead]`.
+fn local_facts(
+    cfg: &thegn_core::config::Config,
+    session: &crate::session::Session,
+    clamped_off: impl FnOnce() -> bool,
+) -> Option<LeadLocal> {
+    if !crate::lead::enabled(cfg) {
+        return clamped_off().then(|| LeadLocal {
+            disabled: true,
+            started: false,
+            tabs: 0,
+            launch_error: None,
+            output_age_secs: None,
+            quiet_grace_secs: cfg.activity.quiet_grace(),
+        });
     }
 
     let (started, tabs) = session
@@ -41,6 +62,7 @@ pub(crate) fn gather_local(
         .map_or((false, 0), |g| (true, g.tabs.len()));
     let now_ms = thegn_core::util::now_ms();
     Some(LeadLocal {
+        disabled: false,
         started,
         tabs,
         launch_error: launch_failure(),
@@ -60,12 +82,26 @@ mod tests {
         TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
     }
 
-    #[allow(dead_code)]
     fn configured() -> thegn_core::config::Config {
         thegn_core::config::Config {
             lead: Some(thegn_core::config_lead::LeadConfig::default()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn facts_are_disabled_only_when_the_clamp_removed_the_lead() {
+        let _guard = test_guard();
+        let session = crate::session::Session::default();
+        let none = thegn_core::config::Config::default();
+
+        let clamped = local_facts(&none, &session, || true).expect("disabled facts");
+        assert!(clamped.disabled && !clamped.started);
+        assert_eq!((clamped.tabs, clamped.launch_error), (0, None));
+        assert!(local_facts(&none, &session, || false).is_none());
+
+        let on = local_facts(&configured(), &session, || true).expect("Lead facts");
+        assert!(!on.disabled);
     }
 
     #[test]

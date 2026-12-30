@@ -30,7 +30,7 @@ pub struct Health {
 /// `:` or `\`: escaping the backend leaves the first unescaped colon as the
 /// backend/model boundary while ordinary identities keep the `backend:model`
 /// spelling.
-fn status_identity(backend: &str, model: &str) -> String {
+pub(crate) fn status_identity(backend: &str, model: &str) -> String {
     let escaped_bytes = backend
         .bytes()
         .filter(|byte| matches!(*byte, b'\\' | b':'))
@@ -65,6 +65,15 @@ impl Health {
         markers
             .get(&key(backend, model))
             .is_some_and(|m| now_ms < m.next_probe_ms)
+    }
+
+    /// When `(backend, model)` is next probed, if it carries a cooldown marker.
+    pub fn next_probe_ms(&self, backend: &str, model: &str) -> Option<i64> {
+        let markers = self
+            .markers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        markers.get(&key(backend, model)).map(|m| m.next_probe_ms)
     }
 
     /// Marks a backend exhausted, classifying the reason and applying the
@@ -187,6 +196,17 @@ mod tests {
         assert!(h.is_exhausted("openrouter", "m", 1000));
         h.record_success("openrouter", "m");
         assert!(!h.is_exhausted("openrouter", "m", 1000));
+    }
+
+    #[test]
+    fn next_probe_ms_reports_marker_and_none_when_healthy() {
+        let h = Health::new();
+        assert_eq!(h.next_probe_ms("p", "m"), None);
+        h.mark_exhausted("p", "m", "HTTP 429 (rate limit)", Some(5_000), 0);
+        assert_eq!(h.next_probe_ms("p", "m"), Some(5_000));
+        assert_eq!(h.next_probe_ms("p", "other"), None);
+        h.record_success("p", "m");
+        assert_eq!(h.next_probe_ms("p", "m"), None);
     }
 
     #[test]
