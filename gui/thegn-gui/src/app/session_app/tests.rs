@@ -1417,6 +1417,70 @@ fn a_live_drawer_comes_back_open_and_a_dead_one_closed() {
 }
 
 #[test]
+fn a_restored_drawer_that_fails_to_attach_launches_and_ends_nothing() {
+    let mut doc: crate::app::session::PersistedSession =
+        serde_json::from_str(&layout_of(1, 1)).unwrap();
+    doc.model.groups[0].drawer.open = true;
+    doc.model.groups[0].drawer.session = Some("drawer-1".into());
+    let doc = serde_json::to_string(&doc).unwrap();
+    for status in [
+        PaneStatus::Error("attach: refused".into()),
+        PaneStatus::Exited(None),
+    ] {
+        let (mut b, mut r) = starting(&doc);
+        drain(&mut b, &mut r, hello());
+        let listed = NetEvent::sessions(roster(&["s0", "drawer-1"]));
+        let fx = drain(&mut b, &mut r, listed);
+        assert!(attaches(&fx).iter().any(|(s, _)| s == "drawer-1"));
+        let pane = crate::app::drawer_ops::DRAWER_PANE;
+        let mut fx = drain(&mut b, &mut r, NetEvent::PaneStatus { pane, status });
+        let read = nets(&fx).into_iter().find_map(|c| match c {
+            NetCmd::ReadSandboxProfile { req, worktree } => Some((*req, worktree.clone())),
+            _ => None,
+        });
+        if let Some((req, worktree)) = read {
+            fx.extend(drain(
+                &mut b,
+                &mut r,
+                NetEvent::SandboxProfileRead {
+                    req,
+                    worktree,
+                    result: Ok(None),
+                },
+            ));
+        }
+        assert_eq!(opens(&fx), 0, "{:?}", nets(&fx));
+        assert!(
+            nets(&fx).iter().all(|c| !matches!(c, NetCmd::Kill { .. })),
+            "{:?}",
+            nets(&fx)
+        );
+        let drawer = &b.session_model().groups[0].drawer;
+        assert!(!drawer.open);
+        assert_eq!(drawer.session.as_deref(), Some("drawer-1"));
+    }
+}
+
+#[test]
+fn a_pin_only_layout_made_while_the_list_was_pending_is_kept() {
+    let (mut b, mut r) = starting(&layout_of(2, 2));
+    drain(&mut b, &mut r, hello());
+    drain(&mut b, &mut r, NetEvent::worktrees(demo::worktrees()));
+    act(&mut b, UiAction::NewSession);
+    act(&mut b, UiAction::SplitRight);
+    act(&mut b, UiAction::PinFocused);
+    act(&mut b, UiAction::CloseTab(0));
+    assert!(b.session_model().groups.is_empty());
+    assert_eq!(b.session_model().pins.len(), 1);
+    b.settle_persist();
+    let before = b.session_model().clone();
+    drain(&mut b, &mut r, NetEvent::sessions(roster(&["s0", "s1"])));
+    assert!(!r.pending());
+    assert_eq!(b.session_model(), &before);
+    assert!(b.persist_deadline().is_some());
+}
+
+#[test]
 fn a_pending_or_failed_session_list_leaves_the_saved_layout_alone() {
     let (mut b, mut r) = starting(&layout_of(2, 2));
     for ev in [

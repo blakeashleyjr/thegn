@@ -1300,7 +1300,8 @@ impl App {
     /// are observers. A person who has already opened something while the
     /// daemon was greeting keeps it: the saved layout is not laid over it.
     pub fn restore_session_for_sessions(&mut self, doc: &str) -> (Vec<Effect>, usize) {
-        if !self.session.model().groups.is_empty() {
+        let model = self.session.model();
+        if !model.groups.is_empty() || !model.pins.is_empty() {
             log::info!("the saved layout was not restored: panes were opened first");
             // Saves were held back until now: write down what is open instead.
             self.schedule_persist();
@@ -1318,6 +1319,7 @@ impl App {
         for p in interactive {
             self.intents.insert(p, (true, false));
         }
+        self.hold_restored_drawers();
         let mut fx = Vec::new();
         self.finish(Outcome::default(), &mut fx);
         self.focus_visible_pane(&mut fx);

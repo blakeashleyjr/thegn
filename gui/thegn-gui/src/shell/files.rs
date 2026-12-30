@@ -9,6 +9,8 @@
 use std::io;
 use std::path::Path;
 
+use crate::app::layout_restore::LayoutRestore;
+
 /// Replace `path` with `contents`, creating its directory first.
 pub(super) fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -19,6 +21,16 @@ pub(super) fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
     let tmp = std::path::PathBuf::from(tmp);
     std::fs::write(&tmp, contents)?;
     std::fs::rename(&tmp, path)
+}
+
+/// Write the window's layout, unless a saved one still waits for the daemon's
+/// roster (or for a daemon that never answers): that one is not overwritten by
+/// what this run shows meanwhile.
+pub(super) fn save_layout(restore: &LayoutRestore, path: &Path, doc: &str) -> io::Result<()> {
+    if restore.pending() {
+        return Ok(());
+    }
+    write_atomic(path, doc)
 }
 
 /// Replace `path` with `contents` the way a file holding private text must be
@@ -79,6 +91,73 @@ pub(super) fn read_or_empty_if_missing(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::UiAction;
+    use crate::app::{App, Effect, UiEvent};
+    use crate::demo;
+    use crate::net::NetEvent;
+    use crate::theme::Theme;
+    use std::time::Duration;
+    use thegn_gfx::pacing::Instant;
+
+    /// Deliver `ev`, then send every save the app asks for down the shell's
+    /// save path. Returns the last document it asked to save.
+    fn save_after(
+        app: &mut App,
+        restore: &mut LayoutRestore,
+        path: &Path,
+        ev: UiEvent,
+    ) -> Option<String> {
+        if let UiEvent::Net(net) = &ev {
+            restore.observe(net);
+        }
+        let mut fx = app.update(ev);
+        fx.extend(app.restore_when_ready(restore));
+        fx.extend(app.update(UiEvent::Deadline {
+            now: Instant::now() + Duration::from_secs(60),
+        }));
+        let mut last = None;
+        for effect in fx {
+            if let Effect::PersistSession(doc) = effect {
+                save_layout(restore, path, &doc).unwrap();
+                last = Some(doc);
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn a_pending_or_failed_roster_leaves_the_layout_file_byte_identical() {
+        let dir = scratch("layout");
+        let path = dir.join("gui-session.json");
+        let saved = "the saved layout\n";
+        std::fs::write(&path, saved).unwrap();
+        let mut restore = LayoutRestore::new(Some(saved.into()));
+        let mut app = App::new(Theme::default(), false);
+        app.await_restore();
+        let mut held = 0;
+        for ev in [
+            UiEvent::Resized {
+                width: 1600,
+                height: 1000,
+            },
+            UiEvent::CellSize { w: 10.0, h: 20.0 },
+            UiEvent::Net(NetEvent::Hello {
+                server: "build-host-1".into(),
+            }),
+            UiEvent::Net(NetEvent::worktrees(demo::worktrees())),
+            UiEvent::Action(UiAction::NewSession),
+            UiEvent::Net(NetEvent::Notice("sessions.list: refused".into())),
+            UiEvent::Action(UiAction::SplitRight),
+        ] {
+            held += usize::from(save_after(&mut app, &mut restore, &path, ev).is_some());
+            assert_eq!(std::fs::read(&path).unwrap(), saved.as_bytes());
+        }
+        assert!(held > 0, "a save was attempted while the gate was shut");
+        let ev = UiEvent::Net(NetEvent::sessions(Vec::new()));
+        let doc = save_after(&mut app, &mut restore, &path, ev).expect("saved after the gate");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), doc);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_write_creates_the_directory_replaces_the_file_and_leaves_no_temp() {

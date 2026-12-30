@@ -476,8 +476,11 @@ A desktop or browser client SHALL apply its saved layout only after the
 connected daemon has greeted it and sent a live session list. Panes whose
 sessions the list does not name, and panes that never had a session, SHALL be
 dropped, with one notice giving the number dropped. A drawer without a listed
-session SHALL come back closed. Restoring SHALL NOT start a session. Until the
-layout has been applied the client SHALL NOT overwrite the saved copy.
+session SHALL come back closed, and so SHALL a restored drawer whose first
+attach fails. Restoring SHALL NOT start or end a session. Until a live session
+list has arrived the client SHALL NOT overwrite the saved copy. When panes or
+pins were opened before that list arrived, the client SHALL skip the saved
+layout and its current layout SHALL become eligible to save.
 
 #### Scenario: The daemon restarted
 
@@ -490,6 +493,16 @@ layout has been applied the client SHALL NOT overwrite the saved copy.
 - **WHEN** a layout with unknown sessions and an empty pane is restored
   against a remote daemon
 - **THEN** no session is opened
+
+#### Scenario: A listed drawer session cannot be attached
+
+- **WHEN** a restored drawer's session is listed and its attach then fails
+- **THEN** the drawer is closed and no session is opened or ended
+
+#### Scenario: Panes were opened while the list was pending
+
+- **WHEN** a live session list arrives after the user has opened panes or pins
+- **THEN** the saved layout is not applied and the current layout is saved
 
 #### Scenario: The session list never arrives
 

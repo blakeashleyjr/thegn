@@ -1247,15 +1247,10 @@ impl Shell {
     /// debounced by the app, but a failure must never take the window down.
     #[cfg(not(target_arch = "wasm32"))]
     fn save_session(&self, doc: &str) {
-        // A layout still waiting for the daemon's roster (or for a daemon that
-        // never answers) is not overwritten by what this run shows meanwhile.
-        if self.restore.pending() {
-            return;
-        }
         let Some(path) = &self.opts.session_file else {
             return;
         };
-        if let Err(e) = files::write_atomic(path, doc) {
+        if let Err(e) = files::save_layout(&self.restore, path, doc) {
             log::warn!("could not save the session to {}: {e}", path.display());
         }
     }

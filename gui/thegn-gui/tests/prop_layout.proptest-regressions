@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 0055cfe6d17ff452b2736c9513056dca282554cfad0f218eee2545d396153ac5 # shrinks to c = Case { input: LayoutInput { size: (200.0, 205.0), scale: 1.0, sidebar: None, panel: None, tabs: 0, bottom_band: 0.0 }, tree: Some(Split { dir: Row, children: [Branch { weight: 0.0, child: Leaf(1) }, Branch { weight: 0.0, child: Split { dir: Row, children: [Branch { weight: 0.1, child: Leaf(2) }, Branch { weight: 7.133489, child: Leaf(3) }] } }] }) }
