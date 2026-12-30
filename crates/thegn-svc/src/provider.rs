@@ -6453,6 +6453,8 @@ impl Provider {
     /// record is adopted (readiness, provisioning, custody) and the record retired;
     /// an adoption failure is an error and keeps the record. A listed VM with
     /// neither this machine's pending record nor managed SSH custody is refused.
+    /// An existing Fly Machine that is not running is started first, so a
+    /// reopened worktree never lands on one the idle policy parked.
     pub async fn ensure_exists(&self, name: &str) -> Result<bool> {
         self.ensure_exists_with_object(name)
             .await
@@ -6513,9 +6515,11 @@ impl Provider {
         }
     }
 
-    /// Resume a parked sandbox (the claim/reopen path — `machine0` `vm_start`,
-    /// `fly` start), waiting until it is reachable. No-op for providers without
-    /// the notion. Idempotent (a running sandbox stays running).
+    /// Resume a parked sandbox (`machine0` `vm_start`, `fly` start) — the
+    /// explicit `thegn env up` path. Reopening a worktree wakes it elsewhere:
+    /// Fly in [`Self::ensure_exists_with_object`], machine0 and Vercel in their
+    /// pane bridges. No-op for providers without the notion. Idempotent (a
+    /// running sandbox stays running).
     pub async fn resume(&self, id: &str) -> Result<()> {
         match self {
             Provider::Machine0(p) => p.resume(id).await,

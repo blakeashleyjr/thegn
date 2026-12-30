@@ -461,6 +461,8 @@ impl FlyProvider {
         Ok(())
     }
 
+    /// Ensure the sandbox exists and is running: the reopen path. An existing
+    /// Machine the idle policy parked is started before this returns.
     pub(crate) async fn ensure_exists_scoped(&self, name: &str) -> Result<(bool, String)> {
         let key = self.scoped_key(name).await?;
         let read_key = key.clone();
@@ -500,6 +502,7 @@ impl FlyProvider {
                 machine.id == row.record.instance_id,
                 "fly: scoped record for {name} does not match the live provider Machine"
             );
+            self.wake(name, &machine).await?;
             return Ok((false, name.to_owned()));
         }
         let account = self.account()?;
@@ -968,6 +971,19 @@ impl FlyProvider {
         budget: std::time::Duration,
         poll: std::time::Duration,
     ) -> Result<()> {
+        self.wait_state_within(app, id, "started", budget, poll)
+            .await
+    }
+
+    /// Poll a machine until it reports the state `want`, within `budget`.
+    async fn wait_state_within(
+        &self,
+        app: &str,
+        id: &str,
+        want: &str,
+        budget: std::time::Duration,
+        poll: std::time::Duration,
+    ) -> Result<()> {
         let base = self.spec.api_base()?;
         let op_budget = crate::op_budget::OpBudget::start(budget);
         let mut last_error = None;
@@ -985,7 +1001,7 @@ impl FlyProvider {
             match result {
                 None => break,
                 Some(Ok(body))
-                    if machines::parse_machine(&body).is_some_and(|m| m.is_started()) =>
+                    if machines::parse_machine(&body).is_some_and(|m| m.state == want) =>
                 {
                     return Ok(());
                 }
@@ -1014,7 +1030,7 @@ impl FlyProvider {
             .map(|error| format!(" (last status read failed: {error:#})"))
             .unwrap_or_default();
         Err(anyhow!(
-            "fly: machine {id} not started after {}s{last}",
+            "fly: machine {id} not {want} after {}s{last}",
             budget.as_secs()
         ))
     }
@@ -1077,6 +1093,38 @@ impl FlyProvider {
     pub async fn start(&self, name: &str) -> Result<()> {
         self.machine_action(name, "start", serde_json::json!({}), "started")
             .await
+    }
+
+    /// Bring an existing Machine back to `started` (a no-op when it already is).
+    /// thegn does this itself instead of relying on Fly Proxy's autostart: the
+    /// service block leaves `autostart` unset, and Fly's own references disagree
+    /// on what an unset value means.
+    async fn wake(&self, name: &str, machine: &machines::FlyMachine) -> Result<()> {
+        if machine.is_started() {
+            return Ok(());
+        }
+        const SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+        const POLL: std::time::Duration = std::time::Duration::from_secs(2);
+        let app = app_name(name);
+        tracing::info!(target: "thegn::fly", name, state = %machine.state, "waking parked machine");
+        if machine.state == "starting" {
+            self.wait_started(&app, &machine.id).await?;
+        } else {
+            // Fly refuses a start while the Machine is still stopping, so a
+            // reopen that races the idle park lets the stop settle first.
+            if machine.state == "stopping" {
+                self.wait_state_within(&app, &machine.id, "stopped", SETTLE, POLL)
+                    .await?;
+            }
+            self.start(name).await?;
+        }
+        // `started` precedes sshd (the stock image reinstalls it on each boot),
+        // and the caller goes straight to ssh: wait for it, as `create` does.
+        if !self.spec.skip_ready_wait {
+            let ip = self.resolve_ip(name).await?;
+            self.wait_reachable(name, &ip).await?;
+        }
+        Ok(())
     }
 
     async fn machine_action(
@@ -3384,6 +3432,121 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(poll_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Reopen `name` against a fake whose Machine starts in `initial`. A
+    /// `stopping` Machine settles to `stopped` on its first status poll and
+    /// refuses a start before that; a `starting` one becomes `started` on its
+    /// second. Returns the result, the final state and the requests seen.
+    async fn reopen_machine_in(
+        name: &str,
+        initial: &str,
+        start_status: u16,
+    ) -> (Result<bool>, String, Vec<String>) {
+        let controller = crate::vps::controller::controller_id().unwrap();
+        let account = std::sync::Arc::new(Mutex::new(String::new()));
+        let state = std::sync::Arc::new(Mutex::new((initial.to_owned(), 0_u32)));
+        let (route_account, route_state) = (account.clone(), state.clone());
+        let hits = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (base, _server) = routed_fly_server(hits.clone(), move |method, path, _| {
+            let mut state = route_state.lock().unwrap();
+            if method == "GET" && path.ends_with("/machines/machine-1") {
+                state.1 += 1;
+                match (state.0.as_str(), state.1) {
+                    ("stopping", _) => state.0 = "stopped".into(),
+                    // Not started on the first poll after a start request.
+                    ("starting", polls) if polls > 1 => state.0 = "started".into(),
+                    _ => {}
+                }
+            }
+            let row = serde_json::json!({
+                "id": "machine-1", "name": "x", "state": state.0,
+                "config": {"metadata": {
+                    "managed-by": "thegn",
+                    crate::vps::CONTROLLER_KEY: controller,
+                    FLY_ACCOUNT_KEY: *route_account.lock().unwrap(),
+                }}
+            });
+            if method == "GET" && path.ends_with("/machines") {
+                (200, serde_json::json!([row]).to_string())
+            } else if method == "GET" && path.ends_with("/machines/machine-1") {
+                (200, row.to_string())
+            } else if method == "POST" && path.ends_with("/machines/machine-1/start") {
+                if start_status != 200 {
+                    (start_status, "{}".into())
+                } else if state.0 == "stopped" {
+                    *state = ("starting".into(), 0);
+                    (200, "{}".into())
+                } else {
+                    (412, "{}".into())
+                }
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let provider = FlyProvider::new(FlySpec {
+            api_base: base.clone(),
+            graphql_url: format!("{base}/"),
+            name: name.into(),
+            ..spec()
+        });
+        *account.lock().unwrap() = provider.account().unwrap();
+        install_scoped_ready(&provider, name).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::provider::Provider::Fly(provider).ensure_exists(name),
+        )
+        .await
+        .expect("reopen must settle");
+        let final_state = state.lock().unwrap().0.clone();
+        let seen = hits.lock().unwrap().clone();
+        (result, final_state, seen)
+    }
+
+    fn start_posts(hits: &[String]) -> usize {
+        hits.iter()
+            .filter(|hit| hit.starts_with("POST ") && hit.contains("/start "))
+            .count()
+    }
+
+    /// Regression (THE-4706): reopening a worktree returned as soon as the
+    /// Machine was found, leaving one the idle policy had stopped parked.
+    #[tokio::test]
+    async fn reopen_starts_a_stopped_machine_and_waits_for_started() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (result, state, hits) = reopen_machine_in("tg-wake-stopped", "stopped", 200).await;
+        assert!(!result.unwrap(), "an existing machine is not a new one");
+        assert_eq!(state, "started", "returned before started: {hits:?}");
+        assert_eq!(start_posts(&hits), 1, "{hits:?}");
+    }
+
+    #[tokio::test]
+    async fn reopen_during_the_park_lets_the_stop_settle_before_starting() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (result, state, hits) = reopen_machine_in("tg-wake-stopping", "stopping", 200).await;
+        assert!(!result.unwrap());
+        assert_eq!(state, "started");
+        assert_eq!(start_posts(&hits), 1, "{hits:?}");
+    }
+
+    #[tokio::test]
+    async fn reopen_of_a_running_or_starting_machine_issues_no_start() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        for (name, initial) in [("tg-wake-run", "started"), ("tg-wake-boot", "starting")] {
+            let (result, state, hits) = reopen_machine_in(name, initial, 200).await;
+            assert!(!result.unwrap());
+            assert_eq!(state, "started");
+            assert_eq!(start_posts(&hits), 0, "{hits:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reopen_reports_a_refused_start_instead_of_success() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let (result, state, hits) = reopen_machine_in("tg-wake-refused", "stopped", 422).await;
+        assert!(result.is_err(), "{hits:?}");
+        assert_eq!(state, "stopped");
     }
 
     #[tokio::test]
