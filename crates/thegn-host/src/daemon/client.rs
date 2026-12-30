@@ -3728,7 +3728,10 @@ mod tests {
             server_launch: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
-            last_client: std::sync::Mutex::new(Some(ControlClient::new(addr))),
+            last_client: std::sync::Mutex::new(PinnedDaemon {
+                client: Some(ControlClient::new(addr)),
+                ..Default::default()
+            }),
             client_id: pane_client_id(),
         }
     }

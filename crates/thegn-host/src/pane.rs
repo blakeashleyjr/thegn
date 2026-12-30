@@ -2910,12 +2910,15 @@ mod tests {
                 server_launch: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
-                last_client: Mutex::new(Some(thegn_svc::control::client::ControlClient::new(
-                    thegn_svc::control::client::ControlAddr::Tcp {
-                        addr,
-                        token: "fixture-token".into(),
-                    },
-                ))),
+                last_client: Mutex::new(crate::daemon::outage::PinnedDaemon {
+                    client: Some(thegn_svc::control::client::ControlClient::new(
+                        thegn_svc::control::client::ControlAddr::Tcp {
+                            addr,
+                            token: "fixture-token".into(),
+                        },
+                    )),
+                    ..Default::default()
+                }),
                 client_id: crate::daemon::client::pane_client_id(),
             },
             first_frames: Mutex::new(Some(first_frames)),
@@ -5539,7 +5542,10 @@ mod tests {
                 server_launch: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
-                last_client: Mutex::new(Some(ControlClient::new(addr))),
+                last_client: Mutex::new(crate::daemon::outage::PinnedDaemon {
+                    client: Some(ControlClient::new(addr)),
+                    ..Default::default()
+                }),
                 client_id: crate::daemon::client::pane_client_id(),
             },
         });

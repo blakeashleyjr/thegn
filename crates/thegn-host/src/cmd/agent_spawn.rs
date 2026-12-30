@@ -2126,6 +2126,7 @@ pub(crate) fn close_tracked_row(
         db,
         row,
         session,
+        WaitStatus::Exited(code),
         tracked_exit_status(code),
         &tracked_exit_note(code),
     )
@@ -2138,6 +2139,7 @@ fn close_lost_row(db: &Db, row: i64, session: &str) -> Result<TrackedClose> {
         db,
         row,
         session,
+        WaitStatus::DaemonLost,
         AgentDispatchStatus::Failed,
         "agent run --wait: the pane daemon was lost before the agent finished",
     )
@@ -2147,6 +2149,7 @@ fn close_row_as(
     db: &Db,
     row: i64,
     session: &str,
+    status: WaitStatus,
     target: AgentDispatchStatus,
     note: &str,
 ) -> Result<TrackedClose> {
@@ -2170,7 +2173,9 @@ fn close_row_as(
         // replacement published since matches nothing and keeps its own
         // evidence. The row is already closed, so a stamp failure only costs
         // that recovery and never the verdict.
-        if let Err(error) = db.stamp_dispatch_exit(&run, code.map(i64::from)) {
+        if let WaitStatus::Exited(code) = status
+            && let Err(error) = db.stamp_dispatch_exit(&run, code.map(i64::from))
+        {
             tracing::warn!(%error, row, "could not persist the observed exit on the closed dispatch row");
         }
         TrackedClose::Closed(target)
@@ -5547,6 +5552,7 @@ mod tests {
             TrackedClose::Closed(AgentDispatchStatus::Failed)
         );
         let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.exit_code, Some(3));
         assert_eq!(read.status, AgentDispatchStatus::Failed);
         assert_eq!(
             db.dispatch_notes(row, None, 0)
@@ -6367,7 +6373,6 @@ mod tests {
 
     #[test]
     fn a_recorded_exit_code_counts_only_for_the_waited_session() {
-        use thegn_core::store::NotificationStore;
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "s1");
         assert_eq!(recorded_exit_code(&db, row, "s1").expect("read"), None);
@@ -6408,6 +6413,7 @@ mod tests {
 
     #[test]
     fn a_lost_daemon_closes_the_tracked_row_so_a_retry_is_admitted() {
+        use thegn_core::store::NotificationStore;
         let db = Db::open_memory().expect("db");
         let row = running_tracked_row(&db, "s1");
         assert_eq!(
@@ -6419,6 +6425,8 @@ mod tests {
             close_lost_row(&db, row, "s1").expect("close"),
             TrackedClose::Closed(AgentDispatchStatus::Failed)
         );
+        let read = db.get_dispatch(row).expect("read").expect("row exists");
+        assert_eq!(read.exited_at_ms, None);
     }
 
     /// A registered worktree whose environment is a Fly machine.

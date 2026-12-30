@@ -1107,7 +1107,7 @@ pub fn disk(cfg: &Config, worktree_arg: Option<String>, all: bool, json: bool) -
     if json {
         // stderr, so the JSON on stdout keeps its shape.
         if let Some(note) = &skipped {
-            eprintln!("{note}");
+            thegn_core::msg::write_stderr_line(note);
         }
         #[derive(serde::Serialize)]
         struct DiskJson<'a> {

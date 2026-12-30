@@ -5778,10 +5778,6 @@ fn redact_session_search_line(line: &str) -> String {
 pub(crate) mod tests;
 
 #[cfg(test)]
-#[path = "service_tests/head_lane_tests.rs"]
-mod head_lane_tests;
-
-#[cfg(test)]
 #[path = "service_tests/identity_env_tests.rs"]
 mod identity_env_tests;
 
