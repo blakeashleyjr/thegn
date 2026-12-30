@@ -1252,8 +1252,13 @@ host without that executable produces a sanitized diagnostic and a nonzero
 status; `--json` returns one `agent_executable_missing` error object. When
 `data = "sshfs"` or `"sync"` projects the worktree to a local mountpoint, the
 agent executes locally and the storage host is not checked for the executable.
-An unreachable SSH host is not reported as a missing executable. A waited JSON
-run also emits one `agent_run_failed` object if session observation fails.
+An unreachable SSH host is not reported as a missing executable.
+
+A waited run reattaches after a lost stream until its timeout. If the local pane
+daemon's process ended, it exits 2 with `error: "daemon_lost"` (the agent did
+not finish); if the daemon stayed unreachable or no longer lists the session, it
+exits 2 with `error: "daemon_unreachable"` and the session may still be running. Both JSON objects carry `session` and
+`row`. See [[daemon-and-sessions]].
 
 For a run started without `--wait`, inspect it later with exactly one target:
 

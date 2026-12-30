@@ -670,6 +670,45 @@ include raw provider text in the diagnostic.
   otherwise, fenced on the run that opened it so a republished session or a
   supervisor verdict is never overwritten, and a timeout leaves the row running
 
+#### Scenario: A waited run outlives a lost stream
+
+- **WHEN** the attach stream of `thegn agent run --wait` ends while the session
+  is still live
+- **THEN** the command reattaches with bounded backoff until its original
+  deadline and reports the session's real exit code, including an exit that
+  happened while it was detached
+
+#### Scenario: The daemon dies under a waited run
+
+- **WHEN** the stream is lost, the process that hosted the session is known to
+  be gone, and the session stays missing for the whole grace period: the local
+  daemon has no listener, or the daemon that answers does not list it
+- **THEN** the command exits with the retryable code and states that the agent
+  did not finish; `--json` emits one object with `"error": "daemon_lost"`, the
+  session and the row
+- **AND** a tracked row closes `failed` under the same run fence, `--pull` runs
+  as after an exit, and the machine is stopped only if no live session uses the
+  worktree, the waited session included
+
+#### Scenario: An exit recorded before contact was lost wins
+
+- **WHEN** contact is lost but the daemon's listing or the tracked row holds the
+  session's exit code
+- **THEN** the command reports that exit code, even when the final screen cannot
+  be read in time
+
+#### Scenario: The daemon stays unreachable under a waited run
+
+- **WHEN** the stream is lost and the deadline passes without an answer about
+  the session or before the grace period is over, the daemon refuses the
+  caller's credentials, or it leaves the session out of its listing for the
+  whole grace period while its host process is not known to be gone
+- **THEN** the command exits with the retryable code, says that the session may
+  still be running, and `--json` emits one object with
+  `"error": "daemon_unreachable"`, the session and the row
+- **AND** the row stays running and the stop for when the session exits is
+  recorded, as after a timeout
+
 #### Scenario: A remote daemon never receives this host's dispatch state
 
 - **WHEN** `THEGN_CONTROL_ADDR` and `THEGN_CONTROL_TOKEN` name an address other
