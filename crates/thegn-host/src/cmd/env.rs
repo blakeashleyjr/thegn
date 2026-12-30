@@ -1720,6 +1720,7 @@ fn forget_destroyed_sandbox(id: &str, wt: &str, is_vercel: bool) {
     if let Err(error) = thegn_core::provision_journal::clear(id) {
         tracing::debug!(target: "thegn::provider", %id, %error, "could not clear deferred provision journal");
     }
+    crate::agent_teardown::clear_initial_attempt(id);
     crate::lifecycle::forget_destroyed_spare(id);
     match Db::open() {
         Ok(db) => {
@@ -4394,7 +4395,15 @@ mod down_tests {
 
     #[test]
     fn down_decision_clears_marker_after_confirmed_destroy_and_keeps_it_on_failure() {
+        use thegn_core::provision_journal::{self as journal, InitialAttempt, InitialPhase};
+
         let _state = crate::testenv::IsolatedState::new();
+        for (id, wt) in [("tg-down", "/wt/down"), ("tg-failed", "/wt/failed")] {
+            let mut attempt = InitialAttempt::create_intent(wt, "vx", id, "vercel", "acct");
+            attempt.object = Some(id.into());
+            attempt.advance(InitialPhase::Created);
+            journal::write_initial(id, &attempt).unwrap();
+        }
         crate::vercel_pull_marker::mark("tg-down");
         assert!(crate::vercel_pull_marker::is_marked("tg-down"));
         let pull_report = report(PullOutcome::UpToDate);
@@ -4434,6 +4443,7 @@ mod down_tests {
         );
         assert!(result.is_ok(), "{result:?}");
         assert!(!crate::vercel_pull_marker::is_marked("tg-down"));
+        assert_eq!(journal::read_initial_result("tg-down").unwrap(), None);
 
         crate::vercel_pull_marker::mark("tg-failed");
         assert!(crate::vercel_pull_marker::is_marked("tg-failed"));
@@ -4468,6 +4478,8 @@ mod down_tests {
         );
         assert!(result.is_err());
         assert!(crate::vercel_pull_marker::is_marked("tg-failed"));
+        let kept = journal::read_initial_result("tg-failed").unwrap();
+        assert!(kept.is_some());
     }
 
     #[test]

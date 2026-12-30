@@ -145,7 +145,7 @@ pub enum Teardown {
 
 /// The two provider calls a confirmed destroy needs (a seam over
 /// [`thegn_svc::provider::Provider`] so the decision is testable offline).
-trait SandboxOps {
+pub(crate) trait SandboxOps {
     fn destroy(&mut self, name: &str) -> Result<(), String>;
     fn inventory(&mut self) -> anyhow::Result<thegn_svc::provider::InventoryReport>;
 }
@@ -212,7 +212,7 @@ pub fn destroy_provider_sandbox_with(
         return Ok(Teardown::Recycled { name });
     }
     let mut ops = provider_for_named(pc, &name).map(LiveOps);
-    let outcome = destroy_and_clear_vercel_marker(
+    let outcome = destroy_and_clear_markers(
         ops.as_mut().map(|ops| ops as &mut dyn SandboxOps),
         pc.provider.trim(),
         worktree,
@@ -242,7 +242,40 @@ fn clear_vercel_pull_marker(provider: &str, name: &str) {
     }
 }
 
-fn destroy_and_clear_vercel_marker(
+/// Drop the initial-provision attempt of a sandbox that is confirmed gone. A
+/// leftover attempt refuses every later provision of the same name.
+pub(crate) fn clear_initial_attempt(name: &str) {
+    if let Err(error) = thegn_core::provision_journal::clear_initial(name) {
+        tracing::warn!(target: "thegn::provider", sandbox = %name, %error, "could not clear the initial provision attempt of a destroyed sandbox");
+    }
+}
+
+/// Destroy a sandbox whose first provision failed, then clear its initial
+/// attempt so the next run creates a new one. An unconfirmed destroy is an
+/// error and keeps the attempt.
+///
+/// Blocking, like [`destroy_provider_sandbox_with`]: call it only off the event
+/// loop.
+pub(crate) fn rollback_created_sandbox(
+    provider: Option<thegn_svc::provider::Provider>,
+    provider_kind: &str,
+    worktree: &str,
+    name: &str,
+) -> anyhow::Result<()> {
+    let mut ops = provider.map(LiveOps);
+    destroy_and_clear_markers(
+        ops.as_mut().map(|ops| ops as &mut dyn SandboxOps),
+        provider_kind.trim(),
+        worktree,
+        name,
+        &mut || Instant::now() + DESTROY_VERIFY_TIMEOUT,
+        &mut std::thread::sleep,
+    )
+    .map_err(anyhow::Error::msg)
+}
+
+/// Confirmed destroy, then the local records that must not outlive the sandbox.
+pub(crate) fn destroy_and_clear_markers(
     ops: Option<&mut dyn SandboxOps>,
     provider: &str,
     worktree: &str,
@@ -252,6 +285,7 @@ fn destroy_and_clear_vercel_marker(
 ) -> Result<(), String> {
     destroy_confirmed(ops, provider, worktree, name, deadline_after_send, sleep)?;
     clear_vercel_pull_marker(provider, name);
+    clear_initial_attempt(name);
     Ok(())
 }
 
@@ -1028,7 +1062,7 @@ mod tests {
         crate::vercel_pull_marker::mark("tg-a");
         assert!(crate::vercel_pull_marker::is_marked("tg-a"));
         assert_eq!(
-            destroy_and_clear_vercel_marker(
+            destroy_and_clear_markers(
                 Some(&mut confirmed),
                 "vercel",
                 "/wt/a",
@@ -1048,7 +1082,7 @@ mod tests {
         crate::vercel_pull_marker::mark("tg-a");
         assert!(crate::vercel_pull_marker::is_marked("tg-a"));
         assert!(
-            destroy_and_clear_vercel_marker(
+            destroy_and_clear_markers(
                 Some(&mut unconfirmed),
                 "vercel",
                 "/wt/a",
@@ -1059,6 +1093,43 @@ mod tests {
             .is_err()
         );
         assert!(crate::vercel_pull_marker::is_marked("tg-a"));
+    }
+
+    #[test]
+    fn initial_attempt_is_cleared_only_after_a_confirmed_destroy() {
+        use thegn_core::provision_journal::{self as journal, InitialAttempt, InitialPhase};
+
+        fn destroy(ops: Option<&mut dyn SandboxOps>, clock: &FakeClock) -> Result<(), String> {
+            destroy_and_clear_markers(
+                ops,
+                "sprites",
+                "/wt/a",
+                "tg-a",
+                // Already past on the first poll: `wait_absent` reads real time.
+                &mut || clock.start,
+                &mut |duration| clock.sleep(duration),
+            )
+        }
+
+        let _state = crate::testenv::IsolatedState::new();
+        let clock = FakeClock::new();
+        let mut attempt = InitialAttempt::create_intent("/wt/a", "dev", "tg-a", "sprites", "acct");
+        attempt.object = Some("tg-a".into());
+        attempt.advance(InitialPhase::Created);
+        journal::write_initial("tg-a", &attempt).unwrap();
+
+        let mut unconfirmed = FakeOps {
+            listed: true,
+            ..FakeOps::default()
+        };
+        assert!(destroy(None, &clock).is_err());
+        assert!(destroy(Some(&mut unconfirmed), &clock).is_err());
+        assert_eq!(unconfirmed.destroys, 1);
+        assert_eq!(journal::read_initial_result("tg-a").unwrap(), Some(attempt));
+
+        let mut confirmed = FakeOps::default();
+        assert_eq!(destroy(Some(&mut confirmed), &clock), Ok(()));
+        assert_eq!(journal::read_initial_result("tg-a").unwrap(), None);
     }
 
     #[test]

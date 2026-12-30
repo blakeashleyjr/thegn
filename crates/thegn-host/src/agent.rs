@@ -4650,19 +4650,17 @@ fn provision_provider_env_inner_run(
                         true,
                         id.clone(),
                         Box::new(move |sandbox_name| {
-                            let destroy_provider =
+                            crate::agent_teardown::rollback_created_sandbox(
                                 crate::provider_factory::provider_for_named_owned(
                                     &destroy_config,
                                     sandbox_name,
                                     destroy_owner.as_deref(),
                                     &destroy_worktree,
-                                )
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("provider could not be rebuilt for destroy")
-                                })?;
-                            block_on_provider(|| async move {
-                                destroy_provider.destroy_new_create(sandbox_name).await
-                            })
+                                ),
+                                &destroy_config.provider,
+                                &destroy_worktree,
+                                sandbox_name,
+                            )
                         }),
                     );
                     tracing::debug!(target: "thegn::startup", %provisioned_name, "registered new sandbox rollback guard");
@@ -7085,18 +7083,18 @@ fn auto_provision_sandbox(
     match block_on_provider(|| async { provider.ensure_exists_with_object(&name).await }) {
         Ok((created, object)) => {
             let destroy_config = pc.clone();
+            let destroy_worktree = worktree.to_string();
             let provisioned_name = name.clone();
             let guard = provision_guard_for_ensure_result(
                 created,
                 name.clone(),
                 Box::new(move |sandbox_name| {
-                    let destroy_provider = provider_for_named(&destroy_config, sandbox_name)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("provider could not be rebuilt for destroy")
-                        })?;
-                    block_on_provider(|| async move {
-                        destroy_provider.destroy_new_create(sandbox_name).await
-                    })
+                    crate::agent_teardown::rollback_created_sandbox(
+                        provider_for_named(&destroy_config, sandbox_name),
+                        &destroy_config.provider,
+                        &destroy_worktree,
+                        sandbox_name,
+                    )
                 }),
             );
             if let Some(mut attempt) = initial_attempt {
