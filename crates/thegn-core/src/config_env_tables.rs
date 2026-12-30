@@ -129,7 +129,7 @@ pub struct EnvSshConfig {
 pub struct EnvBuilderConfig {
     /// Minimum free RAM in MiB required to start a build. 0 disables the gate.
     pub min_free_ram_mib: u64,
-    /// Minimum free disk in MiB required to start a build. 0 disables the gate.
+    /// Minimum free disk in MiB required to start a build. Default 10 GiB; 0 disables the gate.
     pub min_free_disk_mib: u64,
     /// Maximum one-minute load average allowed to start a build. 0 disables it.
     pub max_load: f64,
@@ -139,13 +139,18 @@ impl Default for EnvBuilderConfig {
     fn default() -> Self {
         Self {
             min_free_ram_mib: 0,
-            min_free_disk_mib: 0,
+            min_free_disk_mib: 10 * 1024,
             max_load: 0.0,
         }
     }
 }
 
 impl EnvBuilderConfig {
+    /// What to do about a builder that is below its disk floor.
+    pub const DISK_REMEDY: &'static str = "free space on the builder (its build output is in \
+         ~/.thegn/jobs/target) or lower min_free_disk_mib in [env.<name>.builder] \
+         (0 disables the floor)";
+
     pub(crate) fn validate(&self, prefix: &str) -> Vec<String> {
         if !self.max_load.is_finite() || self.max_load < 0.0 {
             return vec![format!(
@@ -166,9 +171,16 @@ impl EnvBuilderConfig {
         }
         let free_disk_mib = headroom.disk_free_bytes / (1024 * 1024);
         if self.min_free_disk_mib > free_disk_mib {
+            // The probes report a figure they could not read as zero bytes.
+            let found = if headroom.disk_free_bytes == 0 {
+                "free disk is zero or unreadable, which is".to_owned()
+            } else {
+                format!("free disk {free_disk_mib} MiB is")
+            };
             return Some(format!(
-                "free disk {free_disk_mib} MiB is below the {} MiB floor",
-                self.min_free_disk_mib
+                "{found} below the {} MiB floor; {}",
+                self.min_free_disk_mib,
+                Self::DISK_REMEDY
             ));
         }
         if self.max_load > 0.0 {
@@ -1372,7 +1384,40 @@ mod tests {
                 .unwrap()
                 .contains("unavailable")
         );
-        assert_eq!(EnvBuilderConfig::default().refusal(&sample), None);
+    }
+
+    #[test]
+    fn the_builder_disk_floor_is_on_by_default_and_an_explicit_zero_disables_it() {
+        let low = crate::host_probe::Headroom {
+            cpus: 8,
+            mem_total_kb: 16 * 1024 * 1024,
+            mem_available_kb: 3 * 1024 * 1024,
+            load1_milli: 4000,
+            load1_available: true,
+            disk_free_bytes: 9 * 1024 * 1024 * 1024,
+            containers_running: 0,
+        };
+        // A table that sets only another floor keeps the disk default.
+        let unset: EnvBuilderConfig = toml::from_str("max_load = 8.0\n").unwrap();
+        for config in [EnvBuilderConfig::default(), unset] {
+            let why = config.refusal(&low).expect("9 GiB is below the default");
+            assert!(
+                why.contains("free disk 9216 MiB is below the 10240 MiB floor"),
+                "{why}"
+            );
+            assert!(why.contains(EnvBuilderConfig::DISK_REMEDY), "{why}");
+        }
+
+        let off: EnvBuilderConfig = toml::from_str("min_free_disk_mib = 0\n").unwrap();
+        assert_eq!(off.refusal(&low), None);
+
+        let unread = crate::host_probe::Headroom {
+            disk_free_bytes: 0,
+            ..low
+        };
+        let why = EnvBuilderConfig::default().refusal(&unread).unwrap();
+        assert!(why.contains("unreadable"), "{why}");
+        assert_eq!(off.refusal(&unread), None);
     }
 
     #[test]

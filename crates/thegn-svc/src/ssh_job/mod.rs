@@ -160,9 +160,10 @@ impl BuilderLimits {
                 None => return Some("free disk is unknown".to_owned()),
                 Some(kib) if kib < self.min_free_disk_kib => {
                     return Some(format!(
-                        "free disk {} MiB is below the {} MiB floor",
+                        "free disk {} MiB is below the {} MiB floor; {}",
                         kib / 1024,
-                        self.min_free_disk_kib / 1024
+                        self.min_free_disk_kib / 1024,
+                        EnvBuilderConfig::DISK_REMEDY
                     ));
                 }
                 Some(_) => {}
