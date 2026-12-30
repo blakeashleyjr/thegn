@@ -1185,7 +1185,10 @@ host with `data = "in_env"` has the repo seeded at `env up` or session open into
 hash of the local worktree path, so same-named repos or worktrees never share a
 checkout. `env down` removes a remote checkout only when it has that layout
 under the host's `$HOME`; any other recorded remote path is left in place and
-only its location is cleared. The provider "provisioned" marker and cached sandbox home
+only its location is cleared. `thegn wt rm` has the same limit and warns when it
+leaves a checkout in place; otherwise it renames the checkout to
+`.thegn-trash.*` beside it and the host deletes that in the background.
+The provider "provisioned" marker and cached sandbox home
 live in the state dir, so the CLI and daemon agree, and `.thegn-provisioned` is
 excluded from git in remote checkouts. Provisioning fails clearly when Nix is
 required but did not install, and interrupted Nix builds no longer leave the
