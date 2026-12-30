@@ -158,7 +158,7 @@ pub(crate) fn activate_row_target(
                         let Some((tx, waker)) = terminal_restore else {
                             return Activation::Failed;
                         };
-                        // The Lead may not be registered yet ("Enter to start"):
+                        // The Lead may not be registered yet ("… to start"):
                         // record its launch choice so the materialize worker
                         // spawns it, and queue the registry row off-thread.
                         if crate::lead::group::is_lead_group(&name) {

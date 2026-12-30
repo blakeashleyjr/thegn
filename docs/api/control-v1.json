@@ -8085,7 +8085,7 @@
         },
         "state": {
           "type": "string",
-          "description": "LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.",
+          "description": "LeadState token: not_started|idle|working|waiting_on_you|unknown|error.",
           "default": ""
         },
         "paused": {

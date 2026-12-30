@@ -1386,7 +1386,7 @@ pub struct LeadStatusView {
     pub configured: bool,
     pub login: bool,
     pub listener: bool,
-    /// LeadState token: not_started|idle|working|waiting_on_you|paused|unknown|error.
+    /// LeadState token: not_started|idle|working|waiting_on_you|unknown|error.
     pub state: String,
     pub paused: Option<bool>,
     pub tab_sessions: u32,
