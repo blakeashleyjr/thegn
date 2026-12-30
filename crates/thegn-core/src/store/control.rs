@@ -236,6 +236,20 @@ pub trait ControlStore: super::IdempotencyStore {
     /// live (unexpired, unrevoked) and unredeemed, marking `redeemed_at` in the
     /// same UPDATE so a racing second redeem gets `None` (no TOCTOU).
     fn redeem_pairing_code(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>>;
+    /// Give the parked phone token redeemed from code `code_id` a new secret
+    /// hash and expiry, so the endpoint that lost the first reply can redeem
+    /// again. The row keeps its id and label; the previous secret stops
+    /// matching in the same UPDATE. `Ok(None)` unless the code is live
+    /// (unexpired at `now_ms`, unrevoked) and its token is bound to `peer`,
+    /// unapproved and unrevoked.
+    fn replace_parked_phone_token(
+        &self,
+        code_id: &str,
+        peer: &str,
+        token_hash: &str,
+        expires_at: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Option<PairingRow>>;
     /// Revoke a pairing. `Ok(false)` when nothing matched (missing id or
     /// already revoked); revocation stays idempotent for callers that ignore it.
     fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool>;

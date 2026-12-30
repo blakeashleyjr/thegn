@@ -42,8 +42,8 @@ lost phone revoke: thegn_svc::control::tests::missing_revoked_and_expired_tokens
 
 ## Pairing
 
-A pairing code is single-use. thegn stores only its hash. A code expires after
-its `--ttl-mins`.
+A pairing code is single-use, except for the phone retry described below. thegn
+stores only its hash. A code expires after its `--ttl-mins`.
 
 <!-- proof: single use and expiry on stored rows: thegn_core::db_control::tests::redeem_pairing_code_is_single_use_and_atomic (it seeds an already-hashed row);
 wrong-secret redeem does not consume: thegn_svc::control::auth::tests::redeem_flow_mints_scoped_token_once;
@@ -59,6 +59,15 @@ connection that redeemed it.
 <!-- proof: thegn_svc::control::tests::device_code_over_tcp_is_401_and_still_redeemable_over_iroh (the refusal names Iroh);
 thegn_svc::control::auth::tests::redeem_device_code_without_iroh_peer_is_refused_and_not_consumed (non-Iroh peers are refused and the code stays redeemed_at = None; a wrong secret does not consume);
 thegn_svc::control::auth::tests::redeem_device_code_copies_policy_and_binds_peer (bound_peer set) -->
+
+If the reply is lost, the same phone can redeem the same code again until the
+code expires, as long as you have not approved or revoked its token. The retry
+keeps the pairing id and replaces the token, so the earlier token stops
+working. Any other endpoint is refused.
+
+<!-- proof: thegn_svc::control::auth::tests::redeem_device_code_again_from_the_same_endpoint_replaces_the_parked_token;
+thegn_svc::control::auth::tests::redeem_device_code_again_is_refused_for_other_peers_dead_codes_and_decided_tokens;
+thegn_core::db_control::tests::replace_parked_phone_token_needs_a_live_code_the_same_peer_and_no_decision -->
 
 Every later request with that phone token must come from the same Iroh
 endpoint. A copied token from another Iroh endpoint, plain TCP or the local

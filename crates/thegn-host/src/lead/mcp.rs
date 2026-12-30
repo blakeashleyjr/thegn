@@ -1090,6 +1090,17 @@ mod tests {
         ) -> anyhow::Result<Option<thegn_core::store::PairingRow>> {
             self.0.redeem_pairing_code(pairing_id, now_ms)
         }
+        fn replace_parked_phone_token(
+            &self,
+            code_id: &str,
+            peer: &str,
+            token_hash: &str,
+            expires_at: Option<i64>,
+            now_ms: i64,
+        ) -> anyhow::Result<Option<thegn_core::store::PairingRow>> {
+            self.0
+                .replace_parked_phone_token(code_id, peer, token_hash, expires_at, now_ms)
+        }
         fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> anyhow::Result<bool> {
             self.0.revoke_pairing(pairing_id, now_ms)
         }
