@@ -133,29 +133,30 @@ impl NetworkLists {
     /// Whether `observed` is the policy a model-login upload narrowed a sandbox
     /// to ([`narrowed_egress`](crate::vercel::creds::narrowed_egress)) under
     /// these lists: at least one model host, nothing beyond the model hosts, the
-    /// agent registry and the allowed hosts, and every allowed host still there.
+    /// agent registry and the allowed hosts, nothing a block reaches, and every
+    /// allowed host the blocks leave still there.
     pub fn is_login_narrowed(&self, observed: &[String]) -> bool {
-        let expand = |list: &[String]| -> Vec<String> {
-            entries(list)
-                .filter_map(|e| expand_entry(e).ok())
-                .flatten()
-                .collect()
+        use crate::vercel::creds::is_model_egress_host;
+        let blocks = NetworkLists::new(&[], &self.block);
+        let allowed: Vec<String> = entries(&self.allow)
+            .filter_map(|e| expand_entry(e).ok())
+            .flatten()
+            .collect();
+        let Ok(user) = blocks.effective(&allowed) else {
+            return false;
         };
-        let user = expand(&self.allow);
-        let blocked = expand(&self.block);
-        let is_model = |host: &str| {
-            ["claude", "codex"]
-                .iter()
-                .flat_map(|agent| crate::vercel::creds::model_egress_hosts(agent))
-                .any(|model| *model == host)
-        };
-        observed.iter().any(|h| is_model(h))
+        let mut sorted = observed.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        // Applying the blocks to an acceptable policy changes nothing.
+        if blocks.effective(&sorted).as_ref() != Ok(&sorted) {
+            return false;
+        }
+        observed.iter().any(|h| is_model_egress_host(h))
             && observed
                 .iter()
-                .all(|h| is_model(h) || h == "registry.npmjs.org" || user.contains(h))
-            && user
-                .iter()
-                .all(|h| observed.contains(h) || blocked.iter().any(|b| covers(b, h)))
+                .all(|h| is_model_egress_host(h) || h == "registry.npmjs.org" || user.contains(h))
+            && user.iter().all(|h| observed.contains(h))
     }
 }
 
@@ -326,6 +327,23 @@ mod tests {
         assert!(!lists(&["example.com", "new.org"], &[]).is_login_narrowed(&narrowed));
         // The plain effective policy carries no model host.
         assert!(!l.is_login_narrowed(&l.effective(&[]).unwrap()));
+    }
+
+    #[test]
+    fn a_login_policy_reaching_a_blocked_host_is_not_accepted() {
+        // The bare block covers the allowed subdomain.
+        let l = lists(&["api.x.com"], &["x.com"]);
+        assert!(!l.is_login_narrowed(&s(&["*.api.x.com", "api.openai.com", "api.x.com"])));
+        assert!(l.is_login_narrowed(&s(&["api.openai.com"])));
+        // A block inside the allowed subtree leaves only its apex.
+        let l = lists(&["x.com"], &["a.x.com"]);
+        assert!(!l.is_login_narrowed(&s(&["*.x.com", "api.openai.com", "x.com"])));
+        assert!(l.is_login_narrowed(&s(&["api.openai.com", "x.com"])));
+        // Blocked model hosts count too.
+        for block in ["*", "openai.com"] {
+            let l = lists(&[], &[block]);
+            assert!(!l.is_login_narrowed(&s(&["api.openai.com"])), "{block}");
+        }
     }
 
     #[test]

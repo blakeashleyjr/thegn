@@ -784,9 +784,15 @@ impl VercelProvider {
     }
 
     fn forget_session(&self, name: &str) {
+        self.forget_observed_session(name);
+        self.egress_owed.lock().unwrap().remove(name);
+    }
+
+    /// `forget_session` for a read that saw the sandbox stopped. An owed policy
+    /// stays owed: a resume whose answer was lost may still take effect.
+    fn forget_observed_session(&self, name: &str) {
         self.sessions.lock().unwrap().remove(name);
         self.expiry.lock().unwrap().remove(name);
-        self.egress_owed.lock().unwrap().remove(name);
     }
 
     /// Whether a session-scoped request was refused because the session stopped
@@ -819,23 +825,33 @@ impl VercelProvider {
                 SessionStatus::Pending => {}
                 SessionStatus::Stopped | SessionStatus::Failed | SessionStatus::Aborted => {
                     if wake == Wake::Never {
-                        self.forget_session(name);
+                        self.forget_observed_session(name);
                         bail!(STOPPED_TEXT);
                     }
                     if !resumed {
                         resumed = true;
                         self.forget_session(name);
-                        let view =
-                            self.api().get(name, true).await?.ok_or_else(|| {
-                                anyhow!("vercel: sandbox {name} not found on resume")
-                            })?;
-                        // Owed whatever the status: a pending session is
-                        // settled once it is seen running.
+                        // Owed before the request: it may start the sandbox
+                        // even if its answer is lost or this future is dropped.
+                        // Settled once the session is seen running.
                         let resume = self.resumes.fetch_add(1, Ordering::Relaxed);
                         self.egress_owed
                             .lock()
                             .unwrap()
                             .insert(name.to_string(), resume);
+                        let view = match self.api().get(name, true).await {
+                            Ok(Some(view)) => view,
+                            Ok(None) => {
+                                self.cancel_owed_egress(name, resume);
+                                bail!("vercel: sandbox {name} not found on resume");
+                            }
+                            Err(error) => {
+                                if error.downcast_ref::<client::SnapshotExpired>().is_some() {
+                                    self.cancel_owed_egress(name, resume);
+                                }
+                                return Err(error);
+                            }
+                        };
                         if view.status == SessionStatus::Running
                             && let Some(session) = view.session_id.as_deref()
                         {
@@ -847,7 +863,7 @@ impl VercelProvider {
                 }
                 SessionStatus::Stopping | SessionStatus::Snapshotting | SessionStatus::Unknown => {
                     if wake == Wake::Never {
-                        self.forget_session(name);
+                        self.forget_observed_session(name);
                         bail!(STOPPED_TEXT);
                     }
                 }
@@ -856,6 +872,14 @@ impl VercelProvider {
                 bail!("vercel: sandbox {name} did not reach running within 120s");
             }
             tokio::time::sleep(self.poll).await;
+        }
+    }
+
+    /// Drop the debt of `resume`, which definitely started nothing.
+    fn cancel_owed_egress(&self, name: &str, resume: u64) {
+        let mut debts = self.egress_owed.lock().unwrap();
+        if debts.get(name) == Some(&resume) {
+            debts.remove(name);
         }
     }
 
@@ -1866,37 +1890,23 @@ fn observed_matches(observed: &api::ObservedPolicy, expected: &api::ObservedPoli
 }
 
 /// The exact domains of a model-login policy: `allow` (already narrowed) minus
-/// `block`, never merged with the env's egress. Refuses explicit denies that
-/// Vercel cannot represent beneath an allowed wildcard.
+/// `block`, in the same grammar as the effective policy but never merged with
+/// the env's egress. Refuses a block that Vercel cannot represent beneath an
+/// allowed wildcard, and a list that leaves the agent no model host (such as
+/// `network_block = ["*"]`): that login could not work.
 fn vercel_policy_domains(allow: &[String], block: &[String]) -> Result<Vec<String>> {
-    let rules = crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
-    let domains: Vec<String> = rules
+    // Entry validation only (IP literals, malformed names).
+    crate::provider::rules_from(allow, block).map_err(|e| anyhow!("{e}"))?;
+    let domains = NetworkLists::new(&[], block)
+        .effective(allow)
+        .map_err(|e| anyhow!("vercel: {e}"))?;
+    if !domains
         .iter()
-        .filter(|r| r.action == "allow")
-        .map(|r| r.domain.clone())
-        .collect();
-    // Vercel denies unlisted domains, so explicit blocks are implied unless
-    // they overlap a wildcard allow. A block-only policy cannot be expressed.
-    if domains.is_empty() && !rules.is_empty() {
+        .any(|host| thegn_core::vercel::creds::is_model_egress_host(host))
+    {
         bail!(
-            "vercel: egress supports allow lists only; refusing a policy with no allowed \
-             domain"
-        );
-    }
-    let covered = rules
-        .iter()
-        .filter(|r| r.action == "deny" && r.domain != "*")
-        .any(|d| {
-            domains.iter().any(|a| {
-                a == "*"
-                    || a.strip_prefix("*.")
-                        .is_some_and(|s| d.domain == s || d.domain.ends_with(&format!(".{s}")))
-            })
-        });
-    if covered {
-        bail!(
-            "vercel: egress cannot block a domain inside an allowed wildcard; narrow the \
-             allow list"
+            "vercel: network_block blocks every model host the agent needs, so its login could \
+             not work"
         );
     }
     Ok(domains)

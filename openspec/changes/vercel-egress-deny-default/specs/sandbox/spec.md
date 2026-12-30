@@ -37,6 +37,12 @@ port suffix. A repo overlay MUST NOT be able to set these keys.
   asks for the session again while the sandbox is already running
 - **THEN** the effective policy is sent before the session is handed out
 
+#### Scenario: A resume whose answer is lost still gets the policy
+
+- **WHEN** a resume request fails without proving that nothing was resumed, and
+  the same provider client later finds the sandbox running
+- **THEN** the effective policy is sent before the session is handed out
+
 #### Scenario: A read keeps a login-narrowed policy
 
 - **WHEN** a model-login upload narrowed a sandbox's policy and a new process

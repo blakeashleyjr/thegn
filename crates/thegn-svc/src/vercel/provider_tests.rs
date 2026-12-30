@@ -46,6 +46,8 @@ pub(super) struct FakeApi {
     pub(super) snapshots_incomplete: bool,
     /// The resume (`get … resume=true`) answers SnapshotExpired.
     pub(super) resume_expired: bool,
+    /// The resume's answer is lost (an error) this many times.
+    pub(super) resume_lost: Mutex<u32>,
     /// Every create and run body sent, in order.
     pub(super) bodies: Mutex<Vec<serde_json::Value>>,
     /// The last network policy body sent per sandbox name.
@@ -131,6 +133,13 @@ impl Api for FakeApi {
                 self.record(format!("resume {name}"));
                 if self.resume_expired {
                     return Err(client::SnapshotExpired { name: name.into() }.into());
+                }
+                {
+                    let mut left = self.resume_lost.lock().unwrap();
+                    if *left > 0 {
+                        *left -= 1;
+                        bail!("fake: resume timed out");
+                    }
                 }
                 if self.stateful {
                     let n = self.count("resume");
@@ -564,7 +573,7 @@ fn provider_with_egress(
 }
 
 /// Whether the last policy sent for [`NAME`] lists `host`.
-fn allows(fake: &FakeApi, host: &str) -> bool {
+pub(super) fn allows(fake: &FakeApi, host: &str) -> bool {
     fake.policies
         .lock()
         .unwrap()
@@ -2689,6 +2698,56 @@ async fn a_pending_resume_gets_its_policy_once_running() {
         assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
     }
     assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+}
+
+/// A resume whose answer is lost still owes the policy, even if a read sees the
+/// sandbox stopped before it comes up.
+#[tokio::test]
+async fn a_lost_resume_answer_still_owes_the_policy() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let ledger = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeApi {
+        resume_lost: Mutex::new(1),
+        ..FakeApi::default()
+    });
+    fake.gets.lock().unwrap().extend([
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Stopped, None)),
+        Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+    ]);
+    let p = provider(&fake, ledger.path(), 2);
+    p.session_for(NAME, Wake::Allow).await.unwrap_err();
+    p.session_for(NAME, Wake::Never).await.unwrap_err();
+    assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+
+    for _ in 0..2 {
+        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+        assert_eq!(fake.count("policy"), 1, "{:?}", fake.calls());
+    }
+    assert_eq!(fake.count("resume"), 1, "{:?}", fake.calls());
+}
+
+/// A refused resume started nothing, so a session found running later was
+/// resumed by someone else and keeps its policy.
+#[tokio::test]
+async fn a_definite_non_resume_owes_no_policy() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    for resume_expired in [false, true] {
+        let ledger = tempfile::tempdir().unwrap();
+        // Without `resume_expired`, the unscripted resume answers "not found".
+        let fake = Arc::new(FakeApi {
+            resume_expired,
+            ..FakeApi::default()
+        });
+        fake.gets.lock().unwrap().extend([
+            Some(view(NAME, SessionStatus::Stopped, None)),
+            Some(view(NAME, SessionStatus::Running, Some("sess_2"))),
+        ]);
+        let p = provider(&fake, ledger.path(), 2);
+        p.session_for(NAME, Wake::Allow).await.unwrap_err();
+        assert_eq!(p.session_for(NAME, Wake::Allow).await.unwrap(), "sess_2");
+        assert_eq!(fake.count("policy"), 0, "{:?}", fake.calls());
+    }
 }
 
 #[tokio::test]
