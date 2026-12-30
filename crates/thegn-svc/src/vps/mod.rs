@@ -4375,9 +4375,7 @@ mod tests {
             if method == "GET" && path.starts_with("/servers?") {
                 return (200, LISTED.get().cloned().unwrap_or_default());
             }
-            if method == "GET"
-                && path == "/servers/42"
-                && POLLS.fetch_add(1, Ordering::SeqCst) == 0
+            if method == "GET" && path == "/servers/42" && POLLS.fetch_add(1, Ordering::SeqCst) == 0
             {
                 return (502, "{}".to_owned());
             }
