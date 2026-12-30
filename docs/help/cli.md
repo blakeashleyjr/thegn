@@ -691,6 +691,10 @@ over the agent — see [[configuration]]. The daemon composes the same
 sandbox, credentials, model flag and env overlay an interactive pane gets.
 `--permissions Read,Bash` narrows the configured grants for this launch;
 `--widen-permissions` permits a wider set and is only valid on plain opens.
+`--resume <id>` continues exactly that harness-native conversation (a park note
+names one after a daemon restart), and `--backend <name>` pins one of the
+agent's configured backends; neither combines with a stage dispatch, and
+`--backend` is refused with `--stage`.
 `--parent`, `--parent-artifact` and `--chunk` belong to a stage dispatch
 (`--stage --issue`); without `--issue` they are refused rather than ignored.
 `session search --scope worktree` searches the worktree you are in, even from

@@ -1454,6 +1454,7 @@ async fn fetch_state(
                 super::session::PlainOpen {
                     agent: Some(agent.to_string()),
                     backend: None,
+                    resume: None,
                     stage: stage.map(str::to_string),
                     worktree: Some(worktree.to_string()),
                     prompt: prompt.to_string(),

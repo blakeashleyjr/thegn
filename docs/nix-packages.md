@@ -299,6 +299,34 @@ client:
    supported compatibility order.
 6. Only then resume agents and pane work.
 
+## After an unplanned restart
+
+A crash, an out-of-memory kill or host maintenance ends the running agents
+without step 1 above. The dispatch roster in `/data/thegn/thegn.db` survives, so
+tracked agents can be recovered:
+
+1. Wait for `/health` and `/ready`, then run `thegn dispatch list`. The new
+   server records each lost worker as exited, with the note
+   `daemon restarted; worker lost`. About a minute later it closes finished rows
+   and parks interrupted ones in `waiting_human`.
+2. Run `thegn dispatch status <row>` to read the row's notes in full; the list
+   shortens them. For a worker whose harness accepts a session id at launch
+   (today a headless `claude` run), the newest note ends in a
+   `thegn session open … --resume <id>` command. If the note names an env, check
+   that the worktree still uses it, because the conversation lives there.
+3. Run that command on the server. It continues the same conversation, with the
+   sandbox and credentials of a normal launch. The row does not record
+   per-launch grants, so add `--permissions` again if the original launch
+   narrowed them. The resumed session is not tied to the old row, so close that
+   row yourself when the work is done (`thegn dispatch set-status`).
+4. A row without a command has no recorded conversation. Check the worktree for
+   uncommitted work, then dispatch it again. A pipeline row can use
+   `thegn session open --resume-work <row>`.
+
+Output that a lost agent had printed is not kept: `thegn agent result` reports
+the exit but has no output tail after a restart. Sessions opened without
+`--track` or a stage have no roster row and leave no note.
+
 ### Back up the running server
 
 On Fly, this runbook needs an app with exactly one Machine. Find it by its data
@@ -461,7 +489,6 @@ Confirm with `fly volumes list --app thegn-server` that the new Machine is
 attached to the new volume, then continue from step 5. Keep the old volume until
 the rollback is verified. See
 [Fly's snapshot restore guide](https://fly.io/docs/volumes/snapshots/#restore-a-volume-from-a-snapshot).
-
 ## Run without installing
 
 `nix run github:blakeashleyjr/thegn` builds the stable host and starts it

@@ -227,6 +227,22 @@ pub enum SessionAction {
             ]
         )]
         resume_work: Option<i64>,
+        /// Resume exactly this harness-native conversation (the id a park note
+        /// names after a daemon restart) instead of starting a new one. The
+        /// worktree must still use the env the conversation ran in.
+        #[arg(
+            long,
+            value_name = "NATIVE_ID",
+            conflicts_with_all = ["issue", "resume_work"]
+        )]
+        resume: Option<String>,
+        /// Pin a named backend configured on `--agent`.
+        #[arg(
+            long,
+            requires = "agent",
+            conflicts_with_all = ["stage", "issue", "resume_work"]
+        )]
+        backend: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -1001,6 +1017,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             permissions,
             widen_permissions,
             resume_work: resume_row,
+            resume,
+            backend,
             json,
         } => {
             if let Some(raw_agent) = agent.as_deref() {
@@ -1092,7 +1110,8 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
                     &client,
                     PlainOpen {
                         agent,
-                        backend: None,
+                        backend,
+                        resume,
                         stage,
                         worktree,
                         prompt: launch_prompt,
@@ -1508,6 +1527,8 @@ pub(crate) struct PlainOpen<'a> {
     pub agent: Option<String>,
     /// A configured backend on `agent`, for callers such as `agent run`.
     pub backend: Option<String>,
+    /// `--resume`: continue this harness-native conversation.
+    pub resume: Option<String>,
     /// `--stage` without `--issue`: layers the stage's model/env/permissions.
     pub stage: Option<String>,
     /// `--worktree` (resolved to an absolute path here).
@@ -1765,6 +1786,7 @@ fn plain_open_spec<'a>(
     let PlainOpen {
         agent,
         backend,
+        resume,
         stage,
         worktree,
         prompt: launch_prompt,
@@ -1808,8 +1830,7 @@ fn plain_open_spec<'a>(
             // default (headless exactly when a prompt was given).
             headless: headless.then_some(true),
             bind_worktree: bind,
-            // No `--resume` on this CLI path: launch cold.
-            resume: None,
+            resume,
             // A fresh launch never continues a dead session.
             continue_last: false,
             // `--stage` without `--issue` layers the stage's
@@ -4152,6 +4173,38 @@ mod open_stage_tests {
         assert!(stage.is_none());
     }
 
+    /// THE-4640: the command a restart puts in a park note parses.
+    #[test]
+    fn session_open_accepts_the_resume_command_of_a_park_note() {
+        let base = [
+            "thegn",
+            "session",
+            "open",
+            "--agent",
+            "worker",
+            "--worktree",
+            "/tmp/worktree",
+            "--resume",
+            "native-1",
+            "--prompt",
+            "continue",
+        ];
+        let cli = crate::Cli::try_parse_from(base.into_iter().chain(["--backend", "claude-a"]))
+            .expect("resume with a backend parses");
+        let Some(crate::Command::Session { action }) = cli.command else {
+            panic!("expected session command");
+        };
+        let SessionAction::Open {
+            resume, backend, ..
+        } = action
+        else {
+            panic!("expected session open");
+        };
+        assert_eq!(resume.as_deref(), Some("native-1"));
+        assert_eq!(backend.as_deref(), Some("claude-a"));
+        assert!(crate::Cli::try_parse_from(base.into_iter().chain(["--stage", "code"])).is_ok());
+    }
+
     #[test]
     fn session_open_accepts_account_qualified_tracking() {
         let cli = crate::Cli::try_parse_from([
@@ -4272,6 +4325,8 @@ mod open_stage_tests {
             owner: None,
             lease_gen: None,
             resume_work: None,
+            resume: None,
+            backend: None,
             json: false,
         };
         let err = open_action_preflight(&cfg_with_stage(), &action, Some(""))
@@ -6236,6 +6291,8 @@ mod hunt_host_36_tests {
             owner: None,
             lease_gen: None,
             resume_work: None,
+            resume: None,
+            backend: None,
             json: false,
         };
         let err = open_action_preflight(&cfg, &action, Some(""))
@@ -6739,6 +6796,8 @@ mod hunt2_host_36_tests {
             owner: None,
             lease_gen: None,
             resume_work: None,
+            resume: None,
+            backend: None,
             json: false,
         };
 
@@ -6802,6 +6861,7 @@ mod hunt2_host_36_tests {
             PlainOpen {
                 agent: Some("claude".into()),
                 backend: None,
+                resume: None,
                 stage: None,
                 worktree: Some(wt),
                 prompt: "do the work".into(),
