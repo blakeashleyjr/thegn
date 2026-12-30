@@ -551,8 +551,14 @@ worktree removal successful, including when `--yes --discard-sandbox` is used.
 That forced-removal combination MUST NOT require a live remote branch read to
 resolve a registered worktree; it MAY use the recorded branch when the caller
 supplied a branch name. Deprecated `--force` has the same behavior.
-Cleanup MUST validate the recorded remote path before invoking `rm -rf` and
-pass that exact path as a quoted operand after `--`. Paths that lexically name
+Over SSH, cleanup MUST rename the checkout into a `.thegn-trash.*` directory
+beside it and delete that detached on the host, so the deadline covers only the
+rename. An SSH checkout that is not `$HOME/thegn-worktrees/<repo>/<worktree>`
+under the host's own `$HOME`, or is reached through a symlinked seed or repo
+directory, MUST be refused with a warning and left in place. Provider checkouts
+have no seed root and are removed in place.
+Cleanup MUST validate the recorded remote path before removing anything and
+pass paths as quoted operands after `--`. Paths that lexically name
 the remote root or login directory MUST be skipped, including alternate
 spellings such as `//`, `/a/..`, and `.`.
 
@@ -562,6 +568,17 @@ spellings such as `//`, `/a/..`, and `.`.
   hangs or fails
 - **THEN** local removal completes after the bounded remote attempt and the
   cleanup problem is reported as a warning
+
+#### Scenario: A slow SSH delete is not abandoned at the deadline
+
+- **WHEN** a seeded SSH checkout takes longer than 10 seconds to delete
+- **THEN** its original path is gone when cleanup returns, without a warning,
+  and the host finishes deleting the renamed trash later
+
+#### Scenario: An SSH checkout outside the seed root is refused
+
+- **WHEN** the recorded SSH checkout is outside the host's seed root
+- **THEN** cleanup leaves it in place and warns
 
 #### Scenario: Forced removal resolves a registered remote while it is offline
 

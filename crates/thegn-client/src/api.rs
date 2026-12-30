@@ -291,9 +291,6 @@ mod tests {
         "WorkerTranscriptRequest",
     ];
 
-    /// The daemon describes these requests inline, but `thegn-proto` has them.
-    const TYPED_INLINE: &[&str] = &["CiLogsQuery"];
-
     #[test]
     fn every_routed_capability_has_exactly_one_typed_builder() {
         let typed: BTreeSet<&str> = TYPED_ROUTES.iter().map(|(cap, _, _)| *cap).collect();
@@ -312,7 +309,7 @@ mod tests {
                 if cell == "—" {
                     assert_eq!(ours, "()", "{cap}");
                 } else if cell.starts_with('{') {
-                    assert!(ours == "Value" || TYPED_INLINE.contains(&ours), "{cap}");
+                    assert_eq!(ours, "Value", "{cap}");
                 } else if ours == "Value" {
                     unshared.insert(cell);
                 } else {

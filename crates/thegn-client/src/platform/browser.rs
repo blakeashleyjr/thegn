@@ -293,10 +293,26 @@ pub struct PairedToken {
     /// Comma-separated scopes (`read`, `write`, …).
     #[serde(default)]
     pub scopes: String,
-    /// `false` while the daemon's `require_approval` holds the token until an
-    /// operator approves it; requests fail with `unauthorized` until then.
+    /// `false` while the token awaits an operator's approval; requests fail
+    /// with `unauthorized` until then. A phone pairing always starts that way,
+    /// other pairings only under the daemon's `require_approval`.
     #[serde(default = "approved_default")]
     pub approved: bool,
+    /// The kind of device the code was issued for (`phone`), when it was.
+    #[serde(default)]
+    pub device_kind: Option<String>,
+    /// What a device pairing may reach; `None` when the pairing has no policy.
+    #[serde(default)]
+    pub device_policy: Option<PairedDevicePolicy>,
+}
+
+/// The device policy summary in a pairing reply.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PairedDevicePolicy {
+    /// The capability ids the device may call.
+    pub capability_ids: Vec<String>,
+    /// How many worktrees the device may reach.
+    pub worktree_count: usize,
 }
 
 fn approved_default() -> bool {
@@ -310,6 +326,8 @@ impl std::fmt::Debug for PairedToken {
             .field("pairing_id", &self.pairing_id)
             .field("scopes", &self.scopes)
             .field("approved", &self.approved)
+            .field("device_kind", &self.device_kind)
+            .field("device_policy", &self.device_policy)
             .finish()
     }
 }
@@ -667,6 +685,19 @@ mod tests {
         assert!(!format!("{p:?}").contains(SECRET));
         let p = parse_pair_response(&ok(&format!(r#"{{"token":"tgc1_{ID}_{SECRET}"}}"#))).unwrap();
         assert!(p.approved);
+        assert_eq!((p.device_kind, p.device_policy), (None, None));
+        let p = parse_pair_response(&ok(&format!(
+            r#"{{"token":"tgc1_{ID}_{SECRET}","approved":false,"device_kind":"phone","device_policy":{{"capability_ids":["me"],"worktree_count":2}}}}"#
+        )))
+        .unwrap();
+        assert_eq!(p.device_kind.as_deref(), Some("phone"));
+        assert_eq!(
+            p.device_policy,
+            Some(PairedDevicePolicy {
+                capability_ids: vec!["me".into()],
+                worktree_count: 2,
+            })
+        );
 
         assert!(parse_pair_response(&ok(r#"{"token":"nope"}"#)).is_err());
         assert!(parse_pair_response(&ok("[]")).is_err());

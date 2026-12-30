@@ -6,7 +6,7 @@ use std::sync::{
 };
 use thegn_core::forge::{
     ForgeCaps, ForgeError, PrRef, RepoRef,
-    model::{PrAuthor, PrHeader},
+    model::{MergeMethod, PrAuthor, PrHeader},
 };
 
 pub(crate) struct Fixture {
@@ -100,6 +100,7 @@ impl Fixture {
             proof_calls: AtomicUsize::new(0),
             status_calls: AtomicUsize::new(0),
             reruns: AtomicUsize::new(0),
+            merges: AtomicUsize::new(0),
         }
     }
 }
@@ -110,6 +111,7 @@ pub(crate) struct FakeForge {
     pub proof_calls: AtomicUsize,
     pub status_calls: AtomicUsize,
     pub reruns: AtomicUsize,
+    pub merges: AtomicUsize,
 }
 impl thegn_core::seam::Probe for FakeForge {
     fn probe(&self) -> thegn_core::seam::ProbeReport {
@@ -124,6 +126,7 @@ impl Forge for FakeForge {
         ForgeCaps {
             pr_authorship: true,
             pr_status: true,
+            merge_expected_head: true,
             ..Default::default()
         }
     }
@@ -151,6 +154,18 @@ impl Forge for FakeForge {
     fn rerun_failed(&self, _: &GitLoc, _: PrRef) -> Result<u32, ForgeError> {
         self.reruns.fetch_add(1, Ordering::SeqCst);
         Ok(0)
+    }
+    fn merge_pr(
+        &self,
+        _: &GitLoc,
+        _: PrRef,
+        _: MergeMethod,
+        _: bool,
+        _: Option<&str>,
+        _: bool,
+    ) -> Result<(), ForgeError> {
+        self.merges.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -560,6 +575,59 @@ fn unknown_cached_author_local_head_and_selected_provider_are_not_authority() {
     proof.head = moved.head_ref_oid.clone();
     let forge = fixture.forge(vec![proof]);
     assert!(acquire(true, &fixture.db, &forge, &fixture.loc, "github", 7, &moved).is_err());
+}
+
+#[test]
+fn merge_admission_needs_no_local_checkout_at_the_pr_head() {
+    let fixture = Fixture::new();
+    let mut pr = fixture.pr.clone();
+    pr.head_ref_oid = "f".repeat(40);
+    let mut proof = fixture.proof.clone();
+    proof.head.clone_from(&pr.head_ref_oid);
+    let forge = fixture.forge(vec![proof.clone()]);
+    // The checkout is not at the PR head, so agent admission refuses...
+    assert_eq!(
+        acquire(true, &fixture.db, &forge, &fixture.loc, "github", 7, &pr).err(),
+        Some(HELD)
+    );
+    // ...but a merge runs on the forge and needs the forge proof only.
+    let admitted = acquire_merge(true, &forge, &fixture.loc, "github", 7, &pr).unwrap();
+    assert_eq!(admitted.as_ref(), Some(&proof));
+    assert_eq!(
+        revalidate_merge(admitted.as_ref(), &forge, &fixture.loc, &pr),
+        Ok(())
+    );
+
+    // A head that moved together with its proof is still not the admitted head.
+    let mut moved = pr.clone();
+    moved.head_ref_oid = "e".repeat(40);
+    let mut moved_proof = proof;
+    moved_proof.head.clone_from(&moved.head_ref_oid);
+    let moved_forge = fixture.forge(vec![moved_proof]);
+    assert_eq!(
+        revalidate_merge(admitted.as_ref(), &moved_forge, &fixture.loc, &moved),
+        Err(MERGE_HELD)
+    );
+}
+
+#[test]
+fn merge_admission_without_the_policy_asks_for_no_proof() {
+    let fixture = Fixture::new();
+    let forge = fixture.forge(vec![]);
+    assert_eq!(
+        acquire_merge(false, &forge, &fixture.loc, "github", 7, &fixture.pr),
+        Ok(None)
+    );
+    assert_eq!(
+        revalidate_merge(None, &forge, &fixture.loc, &fixture.pr),
+        Ok(())
+    );
+    assert_eq!(forge.proof_calls.load(Ordering::SeqCst), 0);
+    // With the policy on, a forge that cannot answer is a refusal.
+    assert_eq!(
+        acquire_merge(true, &forge, &fixture.loc, "github", 7, &fixture.pr),
+        Err(MERGE_HELD)
+    );
 }
 
 #[test]

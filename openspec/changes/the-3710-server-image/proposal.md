@@ -21,9 +21,15 @@ that native Podman can load.
   runtime directory permissions, bridge availability, and supervision.
 - Build an admitted-release image artifact and add a registry-parameterized
   artifact publication recipe with a dry-run option.
+- Keep secrets that a host passes to the container out of every process
+  environment that uid 1000 can read (THE-4634). The entrypoint and the admin
+  wrapper hand them to `thegn` through an inherited descriptor, and `thegn`
+  keeps them in memory instead of its environment.
 
 ## Out of scope
 
-- Host deployment configuration, health checks, networking, and secrets.
+- Host deployment configuration, health checks, and networking.
+- How a host stores secrets and sets them on the container.
+- Protecting the server's memory from a same-uid process that may trace it.
 - Selecting a registry or publishing from the host-neutral release workflow.
 - Enabling a new `thegn serve` transport or changing channel policy.

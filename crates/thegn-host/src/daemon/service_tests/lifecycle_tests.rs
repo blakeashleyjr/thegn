@@ -234,6 +234,7 @@ async fn shutdown_waits_for_actor_registration_and_does_not_advance_the_clock() 
 async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
     let (svc, _rx) = service(0);
     let svc = Arc::new(svc);
+    svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let window = std::time::Duration::from_secs(30);
     let janitor = tokio::spawn(crate::daemon::idle_exit_loop(
@@ -290,6 +291,11 @@ async fn idle_exit_counts_a_session_that_opened_and_closed_between_samples() {
     assert!(shutdown.is_cancelled(), "idle-exit still fires afterwards");
     assert!(!svc.accepting.load(std::sync::atomic::Ordering::Acquire));
     janitor.await.expect("idle-exit loop ends after cancelling");
+    let exit = svc.lifecycle.exit(now_ms()).expect("exit record");
+    assert_eq!(
+        exit.reason,
+        Some(crate::daemon::lifecycle_record::Reason::Idle)
+    );
 }
 
 /// THE-3423: admission and the final idle check contend on the production
@@ -446,7 +452,7 @@ fn lease_pass_waits_for_the_db_off_the_async_worker() {
 async fn daemon_teardown_runs_when_post_bind_startup_fails() {
     use thegn_core::store::ControlStore as _;
 
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (svc, _rx) = service(0);
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("control.sock");
@@ -495,10 +501,31 @@ async fn daemon_teardown_runs_when_post_bind_startup_fails() {
     drop(listener);
 }
 
+#[tokio::test]
+async fn an_rpc_stop_leaves_an_exit_record_naming_rpc() {
+    use crate::daemon::lifecycle_record::{self, Event, Reason};
+
+    let _state = crate::daemon::support::IsolatedState::new();
+    let (svc, _rx) = service(0);
+    svc.lifecycle.start(&svc.daemon_id, 7, "test", now_ms());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bound = crate::daemon::BoundSocketFile::capture(&dir.path().join("control.sock"));
+
+    svc.shutdown().await;
+    crate::daemon::with_daemon_teardown(async { Ok(()) }, &svc, bound)
+        .await
+        .expect("teardown succeeds");
+
+    let exit = lifecycle_record::last_exit(&lifecycle_record::read()).expect("exit record");
+    assert_eq!(exit.event, Event::Exit);
+    assert_eq!(exit.reason, Some(Reason::Rpc));
+    assert_eq!(exit.daemon_id.as_deref(), Some(svc.daemon_id.as_str()));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn daemon_teardown_preserves_replacement_socket() {
-    let _state = crate::testenv::IsolatedState::new();
+    let _state = crate::daemon::support::IsolatedState::new();
     let (svc, _rx) = service(0);
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("control.sock");
@@ -518,6 +545,78 @@ async fn daemon_teardown_preserves_replacement_socket() {
     assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
     drop(replacement);
     drop(original);
+}
+
+/// THE-4620: a caller that disconnects mid-drain must not leave a daemon
+/// that still serves its socket but refuses every open.
+#[cfg(unix)]
+#[tokio::test]
+async fn requested_shutdown_finishes_after_the_caller_disconnects() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let _state = crate::daemon::support::IsolatedState::new();
+    let (svc, _rx) = service(0);
+    let svc = Arc::new(svc);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("control.sock");
+    let listener = thegn_svc::ipc::IpcListener::Unix(
+        tokio::net::UnixListener::bind(&sock).expect("bound socket"),
+    );
+    let bound = crate::daemon::BoundSocketFile::capture(&sock);
+
+    // A session that is slow to die: it exits only once released.
+    let (msg_tx, mut msg_rx) = mpsc::channel(1);
+    svc.sessions
+        .lock()
+        .await
+        .insert("s1".into(), shutdown_test_entry(msg_tx));
+    let (kill_seen_tx, kill_seen_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let sessions = Arc::clone(&svc.sessions);
+    svc.actor_tasks.lock().await.push(tokio::spawn(async move {
+        assert!(matches!(msg_rx.recv().await, Some(SessionMsg::Kill)));
+        kill_seen_tx.send(()).expect("test observes the kill");
+        release_rx.await.expect("test releases the session");
+        sessions.lock().await.remove("s1");
+    }));
+
+    let app = thegn_svc::control::http::router(dispatch_put_http_state(svc.clone()));
+    let stop = svc.shutdown.clone();
+    let body = async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+        )
+        .with_graceful_shutdown(stop.cancelled_owned())
+        .await
+        .map_err(anyhow::Error::from)
+    };
+    let daemon = crate::daemon::with_daemon_teardown(body, &svc, bound);
+    let caller = async {
+        let mut stream = tokio::net::UnixStream::connect(&sock)
+            .await
+            .expect("connect to the daemon");
+        stream
+            .write_all(b"POST /v1/daemon/shutdown HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("send the shutdown request");
+        kill_seen_rx.await.expect("the drain reached the session");
+        drop(stream);
+        // Let the server notice the disconnect while the drain is pending.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        release_tx.send(()).expect("the session is still draining");
+    };
+
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(daemon, caller)
+    })
+    .await
+    .expect("the daemon exits although the caller left");
+
+    result.expect("the daemon exits cleanly");
+    assert!(svc.shutdown.is_cancelled());
+    assert!(svc.sessions.lock().await.is_empty());
+    assert!(!sock.exists(), "socket file removed");
 }
 
 #[tokio::test(start_paused = true)]

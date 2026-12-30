@@ -6,7 +6,8 @@
 
 An `[env.<name>.builder]` table SHALL be accepted only when that environment
 uses `placement = "ssh"`. It SHALL support minimum free RAM and disk in MiB and
-a maximum one-minute load average. Zero SHALL disable an individual floor.
+a maximum one-minute load average. The disk floor SHALL default to 10 GiB and
+the others to zero. Zero SHALL disable an individual floor.
 For a sample below a floor, the policy SHALL return a refusal reason; equality
 at the maximum load SHALL also refuse. If an enabled measurement is
 unavailable, the policy SHALL refuse. With all floors disabled, every sample

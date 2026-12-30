@@ -407,7 +407,9 @@ From the Hosts panel, `P` opens the read-only **placement plan** and `E` opens
 the **last placement decision** for the selected worktree. Both are also
 available as the palette actions `placement-plan` and `placement-explain`.
 The plan shows the chosen placement plus every candidate's eligibility reason;
-the recorded view shows the last broker trace. Disabled placement and empty
+the recorded view shows the last broker trace. The reason `disk_floor` means the
+host's last probe measured less than 2 GiB of free disk, so it takes no new
+worktrees until space is freed. Disabled placement and empty
 history are labeled as unavailable data rather than presented as a fresh plan.
 An explicitly configured `[env.<name>] placement = "local"` stays local when
 `[placement] enabled = true`, unless that environment also has an explicit

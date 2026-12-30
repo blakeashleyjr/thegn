@@ -1947,6 +1947,9 @@ fn teardown_runtime(
     } else {
         (Ok((Vec::new(), false)), None)
     };
+    // Taken when the checks admit the destroy: a tunnel left running, or armed
+    // meanwhile, could wake the sandbox or follow it back into the spare pool.
+    let mut tunnel_hold = None;
     let teardown = provider_teardown_after_pulls(
         sync_result,
         pull_guard,
@@ -1958,14 +1961,20 @@ fn teardown_runtime(
             discard_file_sync,
         },
         &mut || {
+            tunnel_hold = crate::revtunnel::hold_stopped(&path);
             #[cfg(test)]
             if let Some((_, _, destroy, calls)) = provider_override.as_ref() {
                 calls.set(calls.get() + 1);
+                teardown_fixture::run_destroy_hook();
                 return destroy.clone();
             }
             crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name)
         },
     )?;
+    // No destroy ran (a local env, or a sandbox already gone): stop them here.
+    if tunnel_hold.is_none() {
+        tunnel_hold = crate::revtunnel::hold_stopped(&path);
+    }
     guard_notes.extend(teardown.notes);
     if let Some(sandbox) = &gone_sandbox {
         let provider = cfg
@@ -1986,6 +1995,7 @@ fn teardown_runtime(
     crate::bridge_sup::disconnect_path(&path);
     crate::close_teardown::sandbox_teardown(cfg, &env, loc, &path);
     crate::placement_flow::release(&path);
+    drop(tunnel_hold);
 
     if failures.is_empty() {
         Ok(guard_notes)
@@ -3557,6 +3567,108 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("file pull failed"))
         );
+    }
+
+    #[tokio::test]
+    async fn destroying_a_worktree_aborts_its_reverse_tunnels() {
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let path = worktree.to_string_lossy().into_owned();
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::global_for_test();
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        tunnels.track_for_test(&path, 8484, task);
+
+        let root = base.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            teardown_runtime(
+                &Config::default(),
+                &root,
+                &worktree,
+                &thegn_core::remote::GitLoc::Local(worktree.clone()),
+                Some(&Db::open_memory().unwrap()),
+                false,
+                false,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(!tunnels.has(&path, 8484));
+        crate::revtunnel::wait_finished(&abort).await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_destroy_starts_with_tunnels_stopped_and_unable_to_rearm() {
+        use thegn_core::store::WorkspaceStore;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo");
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let path = worktree.to_string_lossy().into_owned();
+        let cfg: Config = toml::from_str(
+            "[sandbox]\ndefault_env = 'box'\n[env.box]\nplacement = 'provider'\n[env.box.provider]\nprovider = 'sprites'\nid = 'tg-a'\nexec_command = ['true']\n",
+        )
+        .unwrap();
+
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::global_for_test();
+        let before = tunnels.activate(&path);
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        assert!(tunnels.arm_for_test(&before, 8484, task));
+
+        let runtime = tokio::runtime::Handle::current();
+        let (seen, seen_path) = (tunnels.clone(), path.clone());
+        let destroy_calls = tokio::task::spawn_blocking(move || {
+            let db = Db::open_memory().unwrap();
+            db.put_worktree("repo/feature", &root_s, &seen_path, "feature", None, None)
+                .unwrap();
+            db.set_worktree_env(&seen_path, "box").unwrap();
+            let teardown = teardown_fixture::ProviderTeardownOverride::install(
+                &worktree,
+                Ok(()),
+                Ok((Vec::new(), false)),
+                Ok(crate::agent_teardown::Teardown::Recycled {
+                    name: "tg-a".into(),
+                }),
+            );
+            teardown.on_destroy(move || {
+                assert!(abort.is_finished(), "canceled before the destroy starts");
+                let during = seen.activate(&seen_path);
+                for ticket in [&before, &during] {
+                    let connect = runtime.spawn(std::future::pending());
+                    assert!(!seen.arm_for_test(ticket, 8484, connect), "re-armed");
+                }
+            });
+            teardown_runtime(
+                &cfg,
+                &root,
+                &worktree,
+                &thegn_core::remote::GitLoc::Local(worktree.clone()),
+                Some(&db),
+                false,
+                false,
+            )
+            .unwrap();
+            teardown.destroy_calls()
+        })
+        .await
+        .unwrap();
+        assert_eq!(destroy_calls, 1);
+
+        let recreated = tunnels.activate(&path);
+        assert!(
+            tunnels.arm_for_test(&recreated, 8484, tokio::spawn(std::future::pending())),
+            "the hold ends with the teardown"
+        );
+        tunnels.stop_worktree(&path);
     }
 
     #[test]

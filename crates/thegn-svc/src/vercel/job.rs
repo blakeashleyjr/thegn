@@ -81,6 +81,7 @@ pub use crate::selected_job::attempt::{AttemptState, Cleanup, OwnerLease};
 use crate::selected_job::attempt::{LEASE_HEARTBEAT, attempt_from_file, millis_i64, state_name};
 use crate::selected_job::ledger::{self, LedgerRecord, lock_ledger, store_error};
 pub use crate::selected_job::ledger::{ReserveRefusal, ReserveRequest};
+use crate::selected_job::recovery::{cost, outstanding, recovery_is_stale};
 pub use crate::sprites::job::{
     CancelToken, DirSnapshot, ReconcileOutcome, Reconciled, Resume, SnapshotContent,
     SnapshotSource, root_digest,
@@ -120,32 +121,6 @@ const SANDBOX_SLACK: Duration = Duration::from_secs(5 * 60);
 /// the effective ceiling is refused before anything is created, rather than
 /// letting the create request answer 4xx.
 pub const PLAN_MAX_SANDBOX_TIMEOUT: Duration = Duration::from_secs(5 * 60 * 60);
-
-/// Time a recovery pass leaves a non-terminal row alone beyond the owner's own
-/// budgets: the kill and delete budget may still be running in a live owner.
-const RECONCILE_SLACK: Duration = Duration::from_secs(60);
-
-/// Extra margin on the staleness test. The ledger deadline is wall-clock but a
-/// live owner times its stream on the monotonic clock, which stops while the
-/// host is suspended; the margin only absorbs small skew. A suspend longer than
-/// it can still make a live row look stale unless the owner lease in the row
-/// (live heartbeat or live owner process) vouches for it.
-const RECONCILE_CLOCK_MARGIN: Duration = Duration::from_secs(120);
-
-fn recovery_is_stale(record: &AttemptRecord, now_ms: i64) -> bool {
-    if record
-        .lease
-        .as_ref()
-        .is_some_and(|lease| lease.is_live(now_ms))
-    {
-        return false;
-    }
-    let allowance = Duration::from_secs(record.transfer_budget_secs)
-        + CLEANUP_BUDGET
-        + RECONCILE_SLACK
-        + RECONCILE_CLOCK_MARGIN;
-    now_ms >= record.deadline_ms.saturating_add(millis_i64(allowance))
-}
 
 /// Consecutive command-status errors tolerated while waiting for an exit.
 const WAIT_ERROR_LIMIT: u32 = 3;
@@ -612,6 +587,7 @@ impl AttemptRecord {
 impl LedgerRecord for AttemptRecord {
     const PROVIDER: &'static str = PROVIDER;
     const LEDGER_DIR: &'static str = "vercel-jobs";
+    const CLEANUP_BUDGET: Duration = CLEANUP_BUDGET;
     type Binding = BindingRecord;
 
     fn attempt(&self) -> u64 {
@@ -629,6 +605,22 @@ impl LedgerRecord for AttemptRecord {
     // The inherent methods win path resolution, so these do not recurse.
     fn is_terminal(&self) -> bool {
         AttemptRecord::is_terminal(self)
+    }
+
+    fn may_have_reached_provider(&self) -> bool {
+        // A Reserved row that never named a sandbox touched nothing. One that did
+        // (cleanup Pending) may name a live sandbox left by a crash during
+        // create or transfer: settle it once stale.
+        self.state != AttemptState::Reserved
+            || (!self.sandbox.is_empty() && self.cleanup == Cleanup::Pending)
+    }
+
+    fn deadline_ms(&self) -> i64 {
+        self.deadline_ms
+    }
+
+    fn transfer_budget_secs(&self) -> u64 {
+        self.transfer_budget_secs
     }
 
     fn committed_micros(&self) -> u64 {
@@ -1084,16 +1076,6 @@ impl VercelSelectedRunner {
         self.provider.session_for(name, super::Wake::Never).await
     }
 
-    /// Publish a record on a blocking thread (the ledger does synchronous file
-    /// I/O with fsync and rename).
-    async fn persist(&self, record: &AttemptRecord) -> Result<()> {
-        let store = self.store.clone();
-        let record = record.clone();
-        tokio::task::spawn_blocking(move || store.mark(&record))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
     async fn reserve(
         &self,
         recipe: Recipe,
@@ -1235,13 +1217,13 @@ impl VercelSelectedRunner {
         record.lease = Some(OwnerLease::current(thegn_core::util::now_ms()));
         record.sandbox = name.clone();
         record.cleanup = Cleanup::Pending;
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             return Err(self.reject(record, error, Cleanup::NotNeeded, None).await);
         }
-        let egress = thegn_core::vercel::egress::job_egress(&self.provider.spec.egress);
+        let lists = thegn_core::vercel::egress::NetworkLists::for_job();
         if let Err(error) = self
             .provider
-            .create_named_with_egress(&name, timeout_ms, egress)
+            .create_named_with_lists(&name, timeout_ms, lists)
             .await
         {
             let cleanup = if super::definite_create_rejection(&error) {
@@ -1313,7 +1295,7 @@ impl VercelSelectedRunner {
         // The fence. Written before the command starts: a crash from here on
         // reads back as an unknown dispatch and is never rerun blindly.
         record.state = AttemptState::Dispatching;
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             return Err(self.reject_and_teardown(record, error, begun).await);
         }
         // The build clock starts at dispatch, after the transfer.
@@ -1347,7 +1329,7 @@ impl VercelSelectedRunner {
         };
         record.command = Some(command.clone());
         record.state = AttemptState::Running;
-        if let Err(error) = self.persist(&record).await {
+        if let Err(error) = self.store.persist(&record).await {
             // The handles are not durable, so a success would be unreconcilable:
             // stop the command and report indeterminate.
             record.error = Some(format!("cannot persist the command handle: {error:#}"));
@@ -1388,7 +1370,7 @@ impl VercelSelectedRunner {
                             break;
                         }
                         _ = beat.tick() => {
-                            if !self.refresh_lease(&mut record).await {
+                            if !self.store.heartbeat(&mut record).await {
                                 fenced = true;
                                 break;
                             }
@@ -1461,7 +1443,7 @@ impl VercelSelectedRunner {
                     cancelled = true;
                     break;
                 }
-                if !self.refresh_lease(&mut record).await {
+                if !self.store.heartbeat(&mut record).await {
                     fenced = true;
                     break;
                 }
@@ -1595,14 +1577,14 @@ impl VercelSelectedRunner {
         } else {
             match billed_since {
                 None => Some(0),
-                Some(since) => self.cost(since.elapsed()).0,
+                Some(since) => cost(since.elapsed(), self.options.micros_per_second).0,
             }
         };
         record.outputs_fenced = true;
         record.finished_ms = Some(thegn_core::util::now_ms());
         record.lease = None;
         record.error = Some(format!("{error:#}"));
-        if let Err(write_error) = self.persist(&record).await {
+        if let Err(write_error) = self.store.persist(&record).await {
             tracing::warn!(
                 target: "thegn::vercel::job",
                 %write_error,
@@ -1854,7 +1836,7 @@ impl VercelSelectedRunner {
             Cleanup::Pending
         };
         record.sandbox_deleted = deleted;
-        let (cost_micros, cost_basis) = self.cost(begun.elapsed());
+        let (cost_micros, cost_basis) = cost(begun.elapsed(), self.options.micros_per_second);
         record.state = match completion {
             SelectedCompletion::Exited(_) => AttemptState::Finished,
             SelectedCompletion::Signalled(_) => AttemptState::Signalled,
@@ -1876,8 +1858,8 @@ impl VercelSelectedRunner {
         record.spent_micros = if deleted { cost_micros } else { None };
         record.outputs = hashed.outputs.clone();
         let written = match guard {
-            None => self.persist(&record).await.map(|()| true),
-            Some(expected) => self.persist_if_unchanged(expected, &record).await,
+            None => self.store.persist(&record).await.map(|()| true),
+            Some(expected) => self.store.persist_if_unchanged(expected, &record).await,
         };
         match written {
             Ok(true) => {}
@@ -1930,86 +1912,9 @@ impl VercelSelectedRunner {
         }
     }
 
-    /// The per-attempt estimate: elapsed time (transfer included) at the
-    /// configured rate, or an explicitly unlabeled (`None`) cost when no rate is
-    /// configured.
-    fn cost(&self, elapsed: Duration) -> (Option<u64>, String) {
-        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-        if self.options.micros_per_second == 0 {
-            return (None, format!("elapsed {elapsed_ms}ms (no configured rate)"));
-        }
-        let micros = elapsed_ms.saturating_mul(self.options.micros_per_second) / 1000;
-        (
-            Some(micros),
-            format!(
-                "elapsed {elapsed_ms}ms x {} micros/s (configured estimate)",
-                self.options.micros_per_second
-            ),
-        )
-    }
-
     fn unavailable(&self, error: impl std::fmt::Display) -> RunnerRefusal {
         // `{:#}` keeps the cause chain: a refusal is the operator's only clue.
         RunnerRefusal::NotStarted(format!("{}: {error:#}", self.alias))
-    }
-
-    /// `persist` guarded by [`AttemptStore::mark_if_unchanged`].
-    async fn persist_if_unchanged(
-        &self,
-        expected: &AttemptRecord,
-        record: &AttemptRecord,
-    ) -> Result<bool> {
-        let store = self.store.clone();
-        let expected = expected.clone();
-        let record = record.clone();
-        tokio::task::spawn_blocking(move || store.mark_if_unchanged(&expected, &record))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
-    async fn read_attempt(&self, attempt: u64) -> Result<Option<AttemptRecord>> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.read(attempt))
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))?
-    }
-
-    /// False for a row whose owner lease is live, whatever its age; otherwise
-    /// the age-only rule (rows without a lease keep it).
-    fn is_stale(&self, record: &AttemptRecord, now_ms: i64) -> bool {
-        recovery_is_stale(record, now_ms)
-    }
-
-    /// Refresh the owner's heartbeat by compare-and-swap against the row this
-    /// run last wrote. False means a recovery settled the row: the owner must
-    /// stop trusting its own state. A failed write is retried on the next tick.
-    async fn refresh_lease(&self, record: &mut AttemptRecord) -> bool {
-        let store = self.store.clone();
-        let mut held = record.clone();
-        let now_ms = thegn_core::util::now_ms();
-        let result = tokio::task::spawn_blocking(move || {
-            let ours = store.refresh_lease(&mut held, now_ms)?;
-            anyhow::Ok((ours, held))
-        })
-        .await
-        .map_err(|error| anyhow!("ledger task failed: {error}"))
-        .and_then(|inner| inner);
-        match result {
-            Ok((true, held)) => {
-                *record = held;
-                true
-            }
-            Ok((false, _)) => false,
-            Err(error) => {
-                tracing::warn!(
-                    target: "thegn::vercel::job",
-                    %error,
-                    attempt = record.attempt,
-                    "cannot refresh the owner lease heartbeat"
-                );
-                true
-            }
-        }
     }
 
     /// Cancel the owned work of `attempt` from outside the run that owns it:
@@ -2048,31 +1953,14 @@ impl VercelSelectedRunner {
 
     /// One [`reconcile_pending`](Self::reconcile_pending) pass at `now_ms`.
     pub async fn reconcile_pending_at(&self, now_ms: i64) -> Result<Vec<Reconciled>> {
-        let store = self.store.clone();
-        let records = tokio::task::spawn_blocking(move || store.records())
-            .await
-            .map_err(|error| anyhow!("ledger task failed: {error}"))??;
+        let records = self.store.load_all().await?;
+        let due = outstanding(records, now_ms, |record| {
+            record.project == self.binding.project()
+                && record.team_id == self.binding.team_id()
+                && record.project_id == self.binding.project_id()
+        });
         let mut touched = Vec::new();
-        for record in records {
-            if record.project != self.binding.project()
-                || record.team_id != self.binding.team_id()
-                || record.project_id != self.binding.project_id()
-            {
-                continue;
-            }
-            if record.is_terminal() {
-                if record.cleanup != Cleanup::Pending {
-                    continue;
-                }
-            } else if (record.state == AttemptState::Reserved
-                && (record.sandbox.is_empty() || record.cleanup != Cleanup::Pending))
-                || !self.is_stale(&record, now_ms)
-            {
-                // A Reserved row that never named a sandbox touched nothing. One
-                // that did (cleanup Pending) may name a live sandbox left by a
-                // crash during create or transfer: settle it once stale.
-                continue;
-            }
+        for record in due {
             let attempt = record.attempt;
             let outcome = match self.settle_outcome(attempt, false).await {
                 Ok((_, true)) => ReconcileOutcome::Superseded,
@@ -2102,7 +1990,8 @@ impl VercelSelectedRunner {
     /// state was kept. Callers that only return the record discard it.
     async fn settle_outcome(&self, attempt: u64, cancel: bool) -> Result<(AttemptRecord, bool)> {
         let record = self
-            .read_attempt(attempt)
+            .store
+            .load(attempt)
             .await?
             .ok_or_else(|| anyhow!("vercel job ledger: attempt {attempt} is not recorded"))?;
         // Recovery checks the recorded identity before any provider call.
@@ -2110,7 +1999,7 @@ impl VercelSelectedRunner {
         if record.is_terminal() && record.cleanup != Cleanup::Pending {
             return Ok((record, true));
         }
-        if !record.is_terminal() && !self.is_stale(&record, thegn_core::util::now_ms()) {
+        if !record.is_terminal() && !recovery_is_stale(&record, thegn_core::util::now_ms()) {
             bail!(
                 "vercel job ledger: attempt {attempt} is still {} and may belong to a live run; \
                  refusing to kill it before it is stale",
@@ -2137,7 +2026,7 @@ impl VercelSelectedRunner {
                     );
                     // Re-read right before the kill: a row its owner moved on is
                     // never killed.
-                    if self.read_attempt(attempt).await?.as_ref() != Some(&expected) {
+                    if self.store.load(attempt).await?.as_ref() != Some(&expected) {
                         return Ok((self.superseded(attempt).await?, true));
                     }
                     self.kill_command(&record).await;
@@ -2164,9 +2053,9 @@ impl VercelSelectedRunner {
         if gone && estimate_reserved_spend {
             let elapsed_ms = thegn_core::util::now_ms().saturating_sub(record.created_ms);
             let elapsed = Duration::from_millis(u64::try_from(elapsed_ms).unwrap_or(u64::MAX));
-            record.spent_micros = self.cost(elapsed).0;
+            record.spent_micros = cost(elapsed, self.options.micros_per_second).0;
         }
-        if self.persist_if_unchanged(&expected, &record).await? {
+        if self.store.persist_if_unchanged(&expected, &record).await? {
             Ok((record, false))
         } else {
             Ok((self.superseded(attempt).await?, true))
@@ -2180,7 +2069,8 @@ impl VercelSelectedRunner {
             attempt,
             "the ledger row changed during recovery; its newer state is kept"
         );
-        self.read_attempt(attempt)
+        self.store
+            .load(attempt)
             .await?
             .ok_or_else(|| anyhow!("vercel job ledger: attempt {attempt} vanished"))
     }
@@ -2245,6 +2135,7 @@ impl SelectedRunner for VercelSelectedRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selected_job::recovery::{RECONCILE_CLOCK_MARGIN, RECONCILE_SLACK};
 
     fn snapshot(entries: &[(&str, &[u8], bool)]) -> SnapshotContent {
         let mut content = SnapshotContent::new();
