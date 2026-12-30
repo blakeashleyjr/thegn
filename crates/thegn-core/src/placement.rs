@@ -109,9 +109,14 @@ fn remote_launch_script(kind: TransportKind, session_id: &str, raw: &str) -> Str
     )
 }
 
+/// Shown where a configured (or default) mosh transport is replaced by ssh.
+pub const JUMP_HOST_SSH_NOTE: &str =
+    "panes use ssh, not mosh: jump_host cannot carry mosh's UDP session";
+
 /// Interactive-pane transport for an SSH placement. The control plane always
 /// uses plain ssh (mosh can't pipe non-interactive commands); only the pane
-/// honours `Mosh`.
+/// honours `Mosh`, and only without a jump host (see
+/// [`SshPlacement::pane_transport`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportKind {
     Ssh,
@@ -296,6 +301,23 @@ impl SshPlacement {
         }
     }
 
+    /// The transport an interactive pane on this placement really uses.
+    ///
+    /// A jump host carries mosh's ssh bootstrap but not its UDP session, so a
+    /// target that is only reachable through one always gets plain ssh.
+    pub fn pane_transport(&self) -> TransportKind {
+        if self.jump_host.is_some() {
+            TransportKind::Ssh
+        } else {
+            self.kind
+        }
+    }
+
+    /// Why the pane does not use the configured mosh transport, if it does not.
+    pub fn pane_transport_note(&self) -> Option<&'static str> {
+        (self.kind != self.pane_transport()).then_some(JUMP_HOST_SSH_NOTE)
+    }
+
     /// Host spelling for file-transfer operands, which use `host:path` and
     /// therefore need brackets around an IPv6 literal.
     pub fn file_transfer_host(&self) -> String {
@@ -395,9 +417,10 @@ impl SshPlacement {
         // Build the remote command with this transport's persistence behavior.
         let raw = util::sh_join(backend_argv);
         let session_id = dtach_session_id(self, &raw);
-        let remote_cmd = remote_launch_script(self.kind, &session_id, &raw);
+        let transport = self.pane_transport();
+        let remote_cmd = remote_launch_script(transport, &session_id, &raw);
 
-        match self.kind {
+        match transport {
             TransportKind::Mosh => {
                 let ssh = util::sh_join(&self.ssh_base(false));
                 let ssh_remote_cmd = remote_launch_script(TransportKind::Ssh, &session_id, &raw);
@@ -878,7 +901,7 @@ impl Placement {
     pub fn kind(&self) -> String {
         match self {
             Placement::Local => "local".into(),
-            Placement::Ssh(s) => match s.kind {
+            Placement::Ssh(s) => match s.pane_transport() {
                 TransportKind::Mosh => "mosh".into(),
                 TransportKind::Ssh => "ssh".into(),
             },
@@ -892,7 +915,7 @@ impl Placement {
     pub fn label(&self) -> String {
         match self {
             Placement::Local => "local".into(),
-            Placement::Ssh(s) => match s.kind {
+            Placement::Ssh(s) => match s.pane_transport() {
                 TransportKind::Mosh => format!("mosh:{}", s.host),
                 TransportKind::Ssh => format!("ssh:{}", s.host),
             },
@@ -2222,6 +2245,36 @@ mod tests {
             base.windows(2)
                 .any(|w| w == ["-o", "StrictHostKeyChecking=no"])
         );
+    }
+
+    #[test]
+    fn a_jump_host_forces_the_pane_onto_ssh() {
+        let mut s = SshPlacement::plain("u@build-host-1".into(), 22, false, TransportKind::Mosh);
+        assert_eq!(s.pane_transport(), TransportKind::Mosh);
+        assert_eq!(s.pane_transport_note(), None);
+        assert!(s.interactive_wrap(&["zsh".into()]).contains(&"mosh".into()));
+
+        s.jump_host = Some("bastion".into());
+        assert_eq!(s.pane_transport_note(), Some(JUMP_HOST_SSH_NOTE));
+        let argv = s.interactive_wrap(&["zsh".into()]);
+        assert_eq!(argv[0], "ssh");
+        assert!(argv.windows(2).any(|w| w == ["-J", "bastion"]), "{argv:?}");
+        assert!(
+            argv.windows(3).any(|w| w == ["-t", "u@build-host-1", "--"]),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|a| a.contains("mosh")), "{argv:?}");
+
+        // Exactly the pane an explicit ssh transport builds, including the
+        // launch script that needs dtach.
+        let mut explicit = s.clone();
+        explicit.kind = TransportKind::Ssh;
+        assert_eq!(argv, explicit.interactive_wrap(&["zsh".into()]));
+        assert_eq!(explicit.pane_transport_note(), None);
+
+        let placement = Placement::Ssh(s);
+        assert_eq!(placement.kind(), "ssh");
+        assert_eq!(placement.label(), "ssh:u@build-host-1");
     }
 
     #[test]

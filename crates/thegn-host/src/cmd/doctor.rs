@@ -5769,13 +5769,29 @@ struct StrictViolation {
     next_step: &'static str,
 }
 
+/// Whether panes on this placement use mosh once a jump host is accounted for.
+fn pane_uses_mosh(placement: &Placement) -> bool {
+    matches!(
+        placement,
+        Placement::Ssh(ssh)
+            if ssh.pane_transport() == thegn_core::placement::TransportKind::Mosh
+    )
+}
+
+/// Record on a persistence row why its panes do not use the configured mosh.
+fn with_transport_note(mut row: serde_json::Value, placement: &Placement) -> serde_json::Value {
+    if let Placement::Ssh(ssh) = placement
+        && let Some(note) = ssh.pane_transport_note()
+    {
+        row["transport_note"] = note.into();
+    }
+    row
+}
+
 fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
     let mut rows = Vec::new();
     for (name, placement) in remote_ssh_placements(cfg) {
-        let mosh_transport = matches!(
-            &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
+        let mosh_transport = pane_uses_mosh(&placement);
         rows.push(ssh_persistence_row(
             "host",
             &name,
@@ -5792,10 +5808,7 @@ fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
         ));
     }
     if let Some(placement) = sandbox_remote_placement(cfg) {
-        let mosh_transport = matches!(
-            &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
+        let mosh_transport = pane_uses_mosh(&placement);
         rows.push(ssh_persistence_row(
             "sandbox.remote",
             "default",
@@ -5809,20 +5822,20 @@ fn ssh_persistence_json(cfg: &Config) -> serde_json::Value {
 fn ssh_persistence_unverified(cfg: &Config) -> serde_json::Value {
     let mut rows = Vec::new();
     for (name, placement) in remote_ssh_placements(cfg) {
-        let mosh = matches!(
+        let mosh = pane_uses_mosh(&placement);
+        rows.push(with_transport_note(
+            ssh_persistence_unverified_row("host", &name, mosh),
             &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
-        rows.push(ssh_persistence_unverified_row("host", &name, mosh));
+        ));
     }
-    for (name, _, mosh) in ssh_env_placements(cfg) {
-        rows.push(ssh_persistence_unverified_row("env", &name, mosh));
+    for (name, ssh, mosh) in ssh_env_placements(cfg) {
+        rows.push(with_transport_note(
+            ssh_persistence_unverified_row("env", &name, mosh),
+            &Placement::Ssh(ssh),
+        ));
     }
     if let Some(placement) = sandbox_remote_placement(cfg) {
-        let mosh = matches!(
-            &placement,
-            Placement::Ssh(p) if p.kind == thegn_core::placement::TransportKind::Mosh
-        );
+        let mosh = pane_uses_mosh(&placement);
         rows.push(ssh_persistence_unverified_row(
             "sandbox.remote",
             "default",
@@ -5880,6 +5893,9 @@ fn ssh_persistence_report(report: &serde_json::Value) {
             row["mosh_client"].as_str().unwrap_or("unknown"),
             row["mosh_server"].as_str().unwrap_or("unknown"),
         );
+        if let Some(note) = row["transport_note"].as_str() {
+            outln!("    note: {note}");
+        }
         if row["status"] == "not_persistent" {
             let remedy = ssh_persistence_remedy(row["transport"] == "mosh");
             outln!("    next step: {remedy}");
@@ -5913,7 +5929,7 @@ fn ssh_persistence_row(
     let mosh_client = thegn_core::util::which_path("mosh").is_some();
     let reachable = dtach != RuntimeProbe::Unreachable;
     let status = ssh_persistence_status(mosh_transport, dtach, mosh_client, mosh);
-    serde_json::json!({
+    let row = serde_json::json!({
         "source": source,
         "name": name,
         "transport": if mosh_transport { "mosh" } else { "ssh" },
@@ -5923,7 +5939,8 @@ fn ssh_persistence_row(
         "reachable": reachable,
         "verified": status != "unverified",
         "status": status,
-    })
+    });
+    with_transport_note(row, placement)
 }
 
 fn ssh_persistence_status(
@@ -6393,11 +6410,11 @@ fn host_runtime_probes(
 /// Container runtimes probed on each ssh env's host.
 const SSH_ENV_RUNTIMES: [&str; 2] = ["podman", "docker"];
 
-/// Every `[env.X] placement = "ssh"` as `(name, placement, mosh transport)`.
+/// Every `[env.X] placement = "ssh"` as `(name, placement, panes use mosh)`.
 /// Named hosts use the same resolved binding as launch; inline targets retain
 /// `[remote]` inheritance.
 fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPlacement, bool)> {
-    use thegn_core::placement::SshPlacement;
+    use thegn_core::placement::{SshPlacement, TransportKind};
     let mut names: Vec<&String> = cfg.env.keys().collect();
     names.sort();
     names
@@ -6421,7 +6438,7 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
                         )
                         .is_ok() =>
                     {
-                        let mosh = ssh.kind == thegn_core::placement::TransportKind::Mosh;
+                        let mosh = ssh.pane_transport() == TransportKind::Mosh;
                         Some((name.clone(), ssh, mosh))
                     }
                     _ => None,
@@ -6446,39 +6463,36 @@ fn ssh_env_placements(cfg: &Config) -> Vec<(String, thegn_core::placement::SshPl
                 let t = s.trim();
                 (!t.is_empty()).then(|| t.to_string())
             };
-            let transport = e.ssh.transport;
-            Some((
-                name.clone(),
-                SshPlacement {
-                    host: host.to_string(),
-                    port: if inherited_remote {
-                        if cfg.sandbox.remote.port == 0 {
-                            22
-                        } else {
-                            cfg.sandbox.remote.port
-                        }
-                    } else if e.ssh.port == 0 {
+            let ssh = SshPlacement {
+                host: host.to_string(),
+                port: if inherited_remote {
+                    if cfg.sandbox.remote.port == 0 {
                         22
                     } else {
-                        e.ssh.port
-                    },
-                    forward_agent: if inherited_remote {
-                        cfg.sandbox.remote.forward_agent
-                    } else {
-                        e.ssh.forward_agent
-                    },
-                    kind: if transport == thegn_core::config::RemoteTransport::Mosh {
-                        thegn_core::placement::TransportKind::Mosh
-                    } else {
-                        thegn_core::placement::TransportKind::Ssh
-                    },
-                    ssh_config: opt(&e.ssh.ssh_config),
-                    jump_host: opt(&e.ssh.jump_host),
-                    identity: opt(&e.ssh.identity),
-                    extra_args: e.ssh.extra_args.clone(),
+                        cfg.sandbox.remote.port
+                    }
+                } else if e.ssh.port == 0 {
+                    22
+                } else {
+                    e.ssh.port
                 },
-                transport == thegn_core::config::RemoteTransport::Mosh,
-            ))
+                forward_agent: if inherited_remote {
+                    cfg.sandbox.remote.forward_agent
+                } else {
+                    e.ssh.forward_agent
+                },
+                kind: if e.ssh.transport == thegn_core::config::RemoteTransport::Mosh {
+                    TransportKind::Mosh
+                } else {
+                    TransportKind::Ssh
+                },
+                ssh_config: opt(&e.ssh.ssh_config),
+                jump_host: opt(&e.ssh.jump_host),
+                identity: opt(&e.ssh.identity),
+                extra_args: e.ssh.extra_args.clone(),
+            };
+            let mosh = ssh.pane_transport() == TransportKind::Mosh;
+            Some((name.clone(), ssh, mosh))
         })
         .collect()
 }
@@ -10654,6 +10668,40 @@ mod tests {
             lines.join("\n").contains("refusing to start this ssh pane"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn jump_host_rows_report_ssh_with_a_note() {
+        let cfg: Config = toml::from_str(
+            "[env.inline]\nplacement = \"ssh\"\n\n\
+             [env.inline.ssh]\nhost = \"me@build-host-1\"\njump_host = \"bastion\"\n\n\
+             [env.direct]\nplacement = \"ssh\"\n\n\
+             [env.direct.ssh]\nhost = \"me@build-host-2\"\n\n\
+             [env.named]\nplacement = \"ssh\"\nhost = \"vm\"\n\n\
+             [host.vm]\nreach = \"ssh\"\n\n\
+             [host.vm.ssh]\nhost = \"me@build-host-1\"\njump_host = \"bastion\"\n",
+        )
+        .expect("jump-host config parses");
+        let rows = ssh_persistence_unverified(&cfg);
+        let row = |source: &str, name: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["source"] == source && row["name"] == name)
+                .unwrap_or_else(|| panic!("no {source} {name} row in {rows}"))
+        };
+        for (source, name) in [("env", "inline"), ("env", "named"), ("host", "vm")] {
+            let row = row(source, name);
+            assert_eq!(row["transport"], "ssh", "{row}");
+            assert_eq!(
+                row["transport_note"],
+                thegn_core::placement::JUMP_HOST_SSH_NOTE,
+                "{row}"
+            );
+        }
+        let direct = row("env", "direct");
+        assert_eq!(direct["transport"], "mosh");
+        assert!(direct.get("transport_note").is_none(), "{direct}");
     }
 
     #[test]

@@ -3958,10 +3958,10 @@ open_on_detect = false # auto-open the browser (via `browser` above) when a new 
 # [env.gpu-box.ssh]
 # host = "user@gpu-box"      # empty ⇒ inherit the worktree's own target / [sandbox.remote]
 # port = 22
-# transport = "mosh"         # mosh | ssh
+# transport = "mosh"         # mosh | ssh (always ssh when jump_host is set)
 # forward_agent = true
 # ssh_config = "~/.ssh/work.config"   # ssh -F
-# jump_host = "bastion.example.com"   # ssh -J
+# jump_host = "bastion.example.com"   # ssh -J; panes then use ssh, not mosh
 # identity = "~/.ssh/id_work"         # ssh -i
 # extra_args = []
 # [env.gpu-box.builder]    # optional; only valid for placement = "ssh"

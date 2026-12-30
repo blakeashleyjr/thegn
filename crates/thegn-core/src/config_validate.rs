@@ -544,6 +544,12 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        diagnostics.extend(jump_host_mosh_warnings(&raw).into_iter().map(|message| {
+            ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message: locator.locate_diagnostic(message),
+            }
+        }));
         for message in invalid_deny_ref_patterns(&cfg) {
             diagnostics.push(ValidationDiagnostic {
                 severity: ValidationSeverity::Error,
@@ -906,6 +912,34 @@ fn value_span_at_path(
             value_span_at_path(value.as_array()?.get(*index)?, rest)
         }
     }
+}
+
+/// Warn on an explicit `transport = "mosh"` next to a `jump_host` in an
+/// `[env.<n>.ssh]` or `[host.<n>.ssh]` table: such panes always use ssh. Reads
+/// the raw tree because mosh is also the default, which needs no warning.
+fn jump_host_mosh_warnings(raw: &serde_json::Value) -> Vec<String> {
+    use crate::config::RemoteTransport;
+    let mut out = Vec::new();
+    for section in ["env", "host"] {
+        let Some(entries) = raw.get(section).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (name, entry) in entries {
+            let text = |key: &str| entry.get("ssh")?.get(key)?.as_str();
+            let mosh = text("transport").is_some_and(|t| {
+                RemoteTransport::from_str_validated(t) == Ok(RemoteTransport::Mosh)
+            });
+            if mosh && text("jump_host").is_some_and(|jump| !jump.trim().is_empty()) {
+                out.push(format!(
+                    "{}.ssh.transport: \"mosh\" is ignored because jump_host is set; {}. \
+                     Set transport = \"ssh\" or remove the key",
+                    join_key(section, name),
+                    crate::placement::JUMP_HOST_SSH_NOTE
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// `network_audit` subscribes the podman `network` event stream (container
@@ -3139,6 +3173,39 @@ mod tests {
             cfg.sandbox.backend_chain = chain.iter().map(|name| name.to_string()).collect();
         }
         cfg
+    }
+
+    #[test]
+    fn validate_warns_on_explicit_mosh_with_a_jump_host() {
+        let warnings = |section: &str, knobs: &str| {
+            let body = format!("[{section}.ssh]\nhost = \"me@build-host-1\"\n{knobs}");
+            let found: Vec<_> = validate_diagnostics(&body)
+                .into_iter()
+                .filter(|d| d.message.contains("jump_host"))
+                .collect();
+            found
+        };
+        for section in ["env.vm", "host.vm"] {
+            let found = warnings(section, "transport = \"mosh\"\njump_host = \"bastion\"\n");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].severity, ValidationSeverity::Warning);
+            let message = &found[0].message;
+            assert!(
+                message.starts_with(&format!("{section}.ssh.transport: ")),
+                "{message}"
+            );
+            assert!(message.contains("line 3"), "{message}");
+            // The default transport, an ssh transport and a blank jump host
+            // are all fine as written.
+            for knobs in [
+                "jump_host = \"bastion\"\n",
+                "transport = \"ssh\"\njump_host = \"bastion\"\n",
+                "transport = \"mosh\"\njump_host = \" \"\n",
+                "transport = \"mosh\"\n",
+            ] {
+                assert!(warnings(section, knobs).is_empty(), "{section}: {knobs}");
+            }
+        }
     }
 
     #[test]

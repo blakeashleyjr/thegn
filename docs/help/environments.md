@@ -1105,6 +1105,12 @@ otherwise it prints the SSH persistence warning and refuses to start the pane.
 The same happens when mosh cannot start a server for another reason. A pane
 that keeps crashing reports its last real error line, not the ssh login banner.
 
+**Panes behind a jump host always use SSH.** `jump_host` carries mosh's ssh
+bootstrap but not its UDP session, so with `jump_host` set the pane uses plain
+SSH whatever `transport` says, and the target needs `dtach`. `thegn doctor`
+notes each target where this replaces mosh, and `thegn config validate` warns
+when `transport = "mosh"` is written next to a `jump_host`.
+
 > Remote worktrees over SSH/mosh are supported on the stable channel. Kubernetes
 > and cloud providers other than Sprites and Vercel are not live-verified and
 > are offered by the wizard and `thegn fleet` on the dev channel only — see

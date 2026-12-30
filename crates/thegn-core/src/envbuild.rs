@@ -640,6 +640,42 @@ exec_command = ["sh", "-lc", "echo unsafe"]
     }
 
     #[test]
+    fn default_transport_with_a_jump_host_launches_an_ssh_pane() {
+        use crate::config::{EnvConfig, PlacementMode};
+        let mut envc = EnvConfig {
+            placement: PlacementMode::Ssh,
+            ..Default::default()
+        };
+        envc.ssh.host = "me@build-host-1".into();
+        let sb = crate::config::SandboxConfig::default();
+        let wt = Path::new("/srv/repo/dev");
+        let argv = |envc: &EnvConfig, loc: &GitLoc| {
+            build_env_placement("remote", envc, &sb, loc, wt, Path::new("/srv/repo"))
+                .interactive_argv(&["zsh".into()])
+        };
+        let local = GitLoc::Local(wt.to_path_buf());
+        assert!(argv(&envc, &local).contains(&"mosh".to_string()));
+
+        envc.ssh.jump_host = "bastion".into();
+        let out = argv(&envc, &local);
+        assert_eq!(out[0], "ssh");
+        assert!(out.contains(&"-t".to_string()), "{out:?}");
+
+        // A jump host inherited from the worktree's own target counts too.
+        envc.ssh.host.clear();
+        envc.ssh.jump_host.clear();
+        let mut target = crate::remote::SshTarget::plain("build-host-1".into(), 22, false);
+        target.jump_host = Some("bastion".into());
+        let remote = GitLoc::Remote {
+            ssh: target,
+            path: "/srv/repo/dev".into(),
+        };
+        let out = argv(&envc, &remote);
+        assert_eq!(out[0], "ssh");
+        assert!(out.contains(&"-t".to_string()), "{out:?}");
+    }
+
+    #[test]
     fn daytona_without_exec_command_has_no_transport() {
         let pp = provider_placement(&provider_env("daytona"));
         assert!(pp.control_prefix.is_empty());
