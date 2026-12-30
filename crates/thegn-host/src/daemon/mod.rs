@@ -5192,6 +5192,31 @@ mod tests {
     }
 
     #[test]
+    fn startup_purges_an_expired_row_under_our_own_pid_but_not_another_live_pid() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&DaemonRow {
+            heartbeat_at: 0,
+            ..row("predecessor", "v1-state-a", i64::from(std::process::id()))
+        })
+        .unwrap();
+        db.put_lease("s1", "predecessor", None, "relay", Some(i64::MAX), 0)
+            .unwrap();
+
+        // Seen from a different process, the row's pid is another live one.
+        let other_process = std::process::id() + 1;
+        purge_expired_scope_rows(&db, "v1-state-a", None, &|pid| {
+            DaemonRow::other_process_alive(pid, other_process, crate::platform::pid_alive)
+        })
+        .unwrap();
+        assert_eq!(db.daemons_in_scope("v1-state-a").unwrap().len(), 1);
+
+        // Seen from this process, it is a predecessor's.
+        purge_expired_scope_rows(&db, "v1-state-a", None, &pid_alive).unwrap();
+        assert!(db.daemons_in_scope("v1-state-a").unwrap().is_empty());
+        assert!(db.leases("predecessor").unwrap().is_empty());
+    }
+
+    #[test]
     fn startup_registry_block_keeps_the_live_legacy_refusal() {
         let registry = ScopedRegistry {
             rows: vec![row("old-live", "/state/a", 22)],
