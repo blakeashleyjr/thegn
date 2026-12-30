@@ -438,7 +438,8 @@ pub(crate) static CONTROL_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
     )
 });
 
-/// Bounds simultaneous long-running file transfers independently of control calls.
+/// Bounds simultaneous long-running operations (file transfers, checkpoint
+/// create and restore streams) independently of control calls.
 pub(crate) static TRANSFER_GATE: LazyLock<ControlGate> = LazyLock::new(|| {
     ControlGate::new(
         TRANSFER_GLOBAL_CONCURRENCY,
@@ -2675,7 +2676,8 @@ impl ProviderCheckpoints for SpritesProvider {
     ) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             self.prove_listed_sprite(id).await?;
-            let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+            // Held while the progress stream is read, so not a control permit.
+            let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
             let mut body = serde_json::Map::new();
             if let Some(l) = label.map(str::trim).filter(|l| !l.is_empty()) {
                 body.insert("comment".into(), l.into());
@@ -2772,7 +2774,7 @@ impl ProviderCheckpoints for SpritesProvider {
     fn restore<'a>(&'a self, id: &'a str, checkpoint: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.prove_listed_sprite(id).await?;
-            let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+            let control_permit = CONTROL_GATE.acquire(&self.authority()?).await?;
             let checkpoint_resp = self
                 .client
                 .get(self.checkpoint_url(id, checkpoint)?)
@@ -2821,6 +2823,9 @@ impl ProviderCheckpoints for SpritesProvider {
                     "sprites: checkpoint check failed ({checkpoint_status})"
                 ));
             }
+            drop(control_permit);
+            // Nothing is sent yet, so a failure here is an ordinary error.
+            let _permit = TRANSFER_GATE.acquire(&self.authority()?).await?;
             let resp = self
                 .client
                 .post(self.restore_url(id, checkpoint)?)

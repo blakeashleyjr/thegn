@@ -964,13 +964,18 @@ fn restore_reports_a_stream_error() {
 
 /// A tokio mock (so the paused clock drives it) whose checkpoint and restore
 /// streams send one event, then complete after `gap`, or never when `None`.
-async fn start_slow_stream_mock(gap: Option<Duration>) -> String {
+/// The receiver gets one message per stream opened.
+async fn start_slow_stream_mock(
+    gap: Option<Duration>,
+) -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (opened_tx, opened_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let opened = opened_tx.clone();
             tokio::spawn(async move {
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -994,10 +999,17 @@ async fn start_slow_stream_mock(gap: Option<Duration>) -> String {
                 let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
                 stream.write_all(head.as_bytes()).await.unwrap();
                 if request.starts_with(b"GET ") {
-                    stream.write_all(br#"{"id":"v1"}"#).await.unwrap();
+                    let listing = String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.contains("/checkpoints HTTP/"));
+                    let body: &[u8] = if listing { b"[]" } else { br#"{"id":"v1"}"# };
+                    stream.write_all(body).await.unwrap();
                 } else {
                     let info = concat!(r#"{"type":"info","data":"ID: v1"}"#, "\n");
                     stream.write_all(info.as_bytes()).await.unwrap();
+                    // Only the starvation test listens.
+                    opened.send(()).ok();
                     match gap {
                         Some(gap) => tokio::time::sleep(gap).await,
                         None => std::future::pending().await,
@@ -1009,12 +1021,30 @@ async fn start_slow_stream_mock(gap: Option<Duration>) -> String {
             });
         }
     });
-    base
+    (base, opened_rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_checkpoint_streams_do_not_starve_control_calls() {
+    let (base, mut opened) = start_slow_stream_mock(None).await;
+    let (p, _ledger) = recorded(&base, "tgtest1");
+
+    let streams = futures_util::future::join_all((0..4).map(|_| p.checkpoint("tgtest1", None)));
+    let control = async {
+        for _ in 0..4 {
+            opened.recv().await.unwrap();
+        }
+        p.list_checkpoints("tgtest1").await
+    };
+    tokio::select! {
+        _ = streams => panic!("the control call waited for the checkpoint streams"),
+        listed = control => assert!(listed.unwrap().is_empty()),
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn checkpoint_and_restore_outlast_the_control_timeout() {
-    let base = start_slow_stream_mock(Some(Duration::from_secs(40))).await;
+    let (base, _opened) = start_slow_stream_mock(Some(Duration::from_secs(40))).await;
     let (p, _ledger) = recorded(&base, "tgtest1");
     let started = tokio::time::Instant::now();
     assert_eq!(p.checkpoint("tgtest1", None).await.unwrap(), "v1");
@@ -1024,7 +1054,7 @@ async fn checkpoint_and_restore_outlast_the_control_timeout() {
 
 #[tokio::test(start_paused = true)]
 async fn a_silent_checkpoint_or_restore_stream_hits_the_idle_limit() {
-    let base = start_slow_stream_mock(None).await;
+    let (base, _opened) = start_slow_stream_mock(None).await;
     let (p, _ledger) = recorded(&base, "tgtest1");
 
     let checkpoint = p.checkpoint("tgtest1", None).await.unwrap_err();
