@@ -74,9 +74,7 @@ pub(crate) fn cost(elapsed: Duration, micros_per_second: u64) -> (Option<u64>, S
 
 /// Run one ledger operation on a blocking thread (the ledger does synchronous
 /// file I/O with fsync and rename, and waits for its lock).
-async fn blocking<T: Send + 'static>(
-    op: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
+async fn blocking<T: Send + 'static>(op: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(op)
         .await
         .map_err(|error| anyhow!("ledger task failed: {error}"))?
