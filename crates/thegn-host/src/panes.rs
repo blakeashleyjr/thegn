@@ -1349,6 +1349,47 @@ impl Panes {
         id
     }
 
+    /// Insert a pane that attaches `session` through the real relay over
+    /// `source`, as the daemon route does.
+    #[cfg(test)]
+    pub(crate) fn insert_test_attach_pane(
+        &mut self,
+        source: std::sync::Arc<dyn crate::pane_source::ExecSource>,
+        session: String,
+    ) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let open = crate::pane::ExecOpen::Attach {
+            session,
+            cols: 80,
+            rows: 24,
+            fallback: crate::pane::ExecFallback::Prepared(thegn_svc::provider::ExecSpec {
+                argv: vec!["/bin/sh".into()],
+                tty: true,
+                cols: 80,
+                rows: 24,
+                env: Vec::new(),
+                cwd: None,
+            }),
+        };
+        let pane = PtyPane::spawn_stream(
+            id,
+            source,
+            "daemon".into(),
+            "local".into(),
+            open,
+            "sh".into(),
+            24,
+            80,
+            self.tx.clone(),
+            None,
+            &tokio::runtime::Handle::current(),
+            None,
+        );
+        self.table.insert(id, pane);
+        id
+    }
+
     pub(crate) fn with_waker(tx: tokio_mpsc::Sender<PaneEvent>, waker: TerminalWaker) -> Self {
         Self {
             table: std::collections::HashMap::new(),
@@ -2466,6 +2507,18 @@ impl Panes {
                 // provisioned); its CLI argv is simply unused on this path.
                 crate::provider_route::ProviderPaneRoute::Native { shell, program } => {
                     Some((*shell, program))
+                }
+                // The provider is cooling down after some pane's failure. A
+                // saved session still goes back over its own route: the launch
+                // spec would open a second shell beside it.
+                crate::provider_route::ProviderPaneRoute::NativeSavedOnly { shell, program } => {
+                    let has_saved = native_reattach_session(
+                        tab.pane_sessions.get(old),
+                        &shell.provider_name,
+                        &shell.sandbox_id,
+                    )
+                    .is_some();
+                    has_saved.then(|| (*shell, program))
                 }
                 crate::provider_route::ProviderPaneRoute::PlainShell { reason } => {
                     let notice = format!(
@@ -3864,6 +3917,48 @@ mod tests {
             "a session from the previous sandbox must not be attached"
         );
         assert!(panes.table[&stale].is_stream());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cooling_native_route_opens_a_leaf_without_a_saved_session_by_spec() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = worktree.path().to_string_lossy().into_owned();
+        let mut session = one_tab_session();
+        let tab = &mut session.worktrees[0].tabs[0];
+        let leaf = tab.center.pane_ids()[0];
+        let routes = crate::provider_route::ProviderPaneRoutes::default().with(
+            leaf,
+            crate::provider_route::ProviderPaneRoute::NativeSavedOnly {
+                shell: Box::new(crate::agent::NativeShell {
+                    provider: thegn_svc::provider::Provider::Sprites(
+                        thegn_svc::provider::SpritesProvider::new("", "t", "sb-1"),
+                    ),
+                    provider_name: "sprites".into(),
+                    sandbox_id: "sb-1".into(),
+                    inner: "exec sh -l".into(),
+                    workdir: String::new(),
+                    env: Vec::new(),
+                }),
+                program: "sh".into(),
+            },
+        );
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(1024);
+        let mut panes = Panes::new(tx);
+        let specs = [(leaf, host_spec(&["/bin/sh"], Vec::new()))];
+        let chrome = layout::compute(160, 40, true, true);
+        panes
+            .materialize_with_specs(
+                &provider_cfg(),
+                tab,
+                &path,
+                &specs,
+                chrome.center,
+                &[],
+                routes,
+            )
+            .expect("the leaf opens through its launch spec");
+        assert!(!panes.table[&leaf].is_stream());
     }
 
     #[test]

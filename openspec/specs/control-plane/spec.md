@@ -2573,6 +2573,31 @@ authorize replacement, and checking absence MUST NOT start another daemon.
 - **WHEN** attachment or roster access fails without authoritative absence
 - **THEN** no fresh shell is opened and recovery retains the exact session identity
 
+#### Scenario: The first attach after launch runs out of retries
+
+- **WHEN** a restored pane, in a sole, split or terminal tab, exhausts its attach budget without authoritative absence
+- **THEN** its layout slot, saved session record, remembered command and scrollback survive, including when the layout is saved during the outage, no exit is recorded for it, its worktree's session-end hook does not run, and a later attach reaches the original session without a fresh open
+
+#### Scenario: The first attach is still pending at the startup-shell deadline
+
+- **WHEN** a pane is still attaching its saved session when the startup-shell watchdog deadline passes
+- **THEN** the watchdog does not replace the pane, and its deadline counts from the moment the session is reached
+
+#### Scenario: A replacement for an absent session has an unknown outcome
+
+- **WHEN** a session is proven absent and the open of its replacement fails without proof that nothing was started
+- **THEN** the absent session's record is not kept, and a split or terminal tab does not retry it
+
+#### Scenario: A saved native session is restored during a provider's failure cooldown
+
+- **WHEN** a pane with a saved session in its worktree's provider sandbox is restored while `exec = "auto"` is backing off from native exec
+- **THEN** the pane reattaches over native exec, and panes without a saved session keep using the fallback route
+
+#### Scenario: A split pane's attach is refused immediately and repeatedly
+
+- **WHEN** a split pane's saved session is refused at once three times in a row
+- **THEN** automatic retries stop for that tab and the saved session record is kept
+
 ### Requirement: Session recovery is bounded and cancellation-aware
 
 After transport loss the relay SHALL retry the exact known session within a
