@@ -2189,6 +2189,16 @@ with a fresh probe MUST perform zero transfers and zero installs.
   reaps rsync, and drains stderr independently while keeping `--partial --inplace`
   resume behavior
 
+#### Scenario: A runtime outside the login PATH is found on a remote host
+
+- **WHEN** a remote host has its container runtime in a common Homebrew, Podman
+  installer or Nix directory that its non-interactive login shell leaves off PATH
+- **THEN** the probe, headroom and later provisioning commands search that
+  directory after the host's own PATH and find the runtime, while commands on
+  the local machine keep the local PATH unchanged
+- **AND** an rsync transfer starts the remote rsync server through the same
+  lookup, so a reported rsync can also be launched
+
 ### Requirement: Concurrent provisioning of one host is single-flight
 
 thegn SHALL serialize provisioning per host: when N worktrees (or the CLI)

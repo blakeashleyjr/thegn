@@ -92,6 +92,10 @@ reachability, saved heartbeat, headroom sample and effective image. The
 `builders` array in `thegn doctor --json` contains the same facts. Doctor does
 not start provisioning or refresh saved samples.
 
+On a remote host, provisioning also looks for tools such as `podman` in the
+usual Homebrew, Podman installer and Nix directories, even when the host's
+non-interactive login shell does not put them on `PATH`.
+
 The heartbeat shown here belongs to the provisioning driver. The driver clears
 it when provisioning reaches `Ready` or `Failed`, so a blank heartbeat is
 normal for a provisioned host. The durable checkpoint and latest headroom
