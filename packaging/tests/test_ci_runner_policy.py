@@ -273,6 +273,7 @@ class CiRunnerPolicyTests(unittest.TestCase):
             "coverage",
             "sandbox-e2e",
             "security-e2e",
+            "api-client",
             "nix-build",
             "web-client-smoke",
         }

@@ -141,17 +141,27 @@ pub(crate) async fn on_resolved(svc: Arc<DaemonService>, req: ApprovalResolve) {
 /// The trusted description of an approval triple, for the panel and the
 /// push. Falls back to "unverified request" when no trusted payload names it.
 pub(crate) fn describe(db: &Db, issue: &str, stage: &str, sha: &str) -> String {
-    let sha7: String = sha.chars().take(7).collect();
-    let trusted = match effect_kind(issue, stage) {
+    describe_trusted(db, issue, stage, sha)
+        .unwrap_or_else(|| format!("unverified request: {issue} {stage} @ {}", short_sha(sha)))
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+/// The trusted description of an approval triple, or `None` when no trusted
+/// payload names it.
+pub(crate) fn describe_trusted(db: &Db, issue: &str, stage: &str, sha: &str) -> Option<String> {
+    match effect_kind(issue, stage) {
         EffectKind::RuleArm => issue
             .strip_prefix(RULE_PREFIX)
             .and_then(|rule| crate::automation_arming::describe(db, rule, sha)),
         EffectKind::Proposal => crate::automation_proposal::describe(db, issue, stage, sha),
-        EffectKind::Lane => lane_description(db, issue, stage, &sha7),
-        // Built by the outward gate from the call itself (lane 4).
+        EffectKind::Lane => lane_description(db, issue, stage, &short_sha(sha)),
+        // Built by the outward gate from the call itself (lane 4), in the
+        // daemon's memory: any other process sees `None`.
         EffectKind::Outward => super::lead_caps::outward::describe(issue, stage, sha),
-    };
-    trusted.unwrap_or_else(|| format!("unverified request: {issue} {stage} @ {sha7}"))
+    }
 }
 
 /// A lane approval is trusted when the roster has a dispatch row for that
@@ -235,6 +245,15 @@ mod tests {
                 "{issue} {stage}"
             );
         }
+    }
+
+    #[test]
+    fn describe_trusted_is_none_for_unknown_triple() {
+        let db = Db::open_memory().unwrap();
+        assert_eq!(
+            describe_trusted(&db, "linear:THE-1", "coder", "abcdef0123"),
+            None
+        );
     }
 
     #[test]

@@ -246,8 +246,11 @@ repo other people push to:
   you rather than racing them. Its prompts require
   `git push --force-with-lease`, never a plain `--force`.
 - **`own_prs_only`** — a PR you didn't author is watched and displayed
-  but never written to. If thegn cannot tell who you are, it assumes the
-  PR is not yours.
+  but never written to: thegn doesn't run an agent on it, merge it, enable
+  auto-merge on it or delete its branch. Once it is green it shows as
+  `ready` for you to merge yourself. If thegn cannot tell who you are, it
+  assumes the PR is not yours. Only GitHub and GitHub Enterprise can prove
+  who wrote a PR today, so on other forges every PR stops at `ready`.
 - **`reset_attempts_on_push`** — when `pause_on_foreign_push` is off, a new
   commit refills the attempt budget, because a pull request lives for days and
   a one-shot budget would exhaust once and stick forever. A foreign push held

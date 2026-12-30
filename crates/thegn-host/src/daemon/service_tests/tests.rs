@@ -198,8 +198,28 @@ fn service_with_feed_capacity(
     (svc, rx)
 }
 
-fn isolated_state() -> crate::testenv::IsolatedState {
-    crate::testenv::IsolatedState::new()
+fn isolated_state() -> crate::daemon::support::IsolatedState {
+    crate::daemon::support::IsolatedState::new()
+}
+
+/// Router state for a local-admin HTTP listener over `svc`.
+fn dispatch_put_http_state(svc: Arc<DaemonService>) -> thegn_svc::control::http::ControlState {
+    thegn_svc::control::http::ControlState {
+        api: svc.clone(),
+        store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: svc.shutdown.clone(),
+        local_admin: true,
+        daemon_euid: thegn_svc::ipc::effective_uid(),
+        require_approval: false,
+        server_label: "test thegn".into(),
+        cors_origins: Vec::new(),
+        event_streams: Default::default(),
+        input_idempotency: Default::default(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
+    }
 }
 
 /// A real git worktree (canonical path, so macOS `/private/var` aliasing

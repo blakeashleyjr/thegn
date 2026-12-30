@@ -19,21 +19,25 @@ in `Cargo.lock`). Claims marked _unverified_ were not checked against source.
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
 | Direct control (`thegn pair direct`)    | `crates/thegn-svc/src/control/iroh.rs` `bind_direct`, `crates/thegn-svc/src/control/client.rs` `iroh_control_stream` | None. Both sides use `presets::Minimal` with `RelayMode::Disabled`. The client refuses relay addresses. | None (`clear_address_lookup()`). Concrete IP addresses only. |
 | Call-home reach (sandbox to compositor) | `crates/thegn-svc/src/iroh_reach.rs` `IrohHome::bind`                                                                | n0 (`presets::N0`).                                                                                     | n0 pkarr publish and resolve, plus n0 DNS lookup.            |
-| Phone pairing (`thegn pair new`)        | `crates/thegn-host/src/cmd/pair.rs`                                                                                  | Not iroh. Bearer-token HTTP.                                                                            | Not applicable.                                              |
+| Relayed control (`serve --iroh-relay`)  | `crates/thegn-svc/src/control/iroh.rs` `bind_control`                                                                | The relays that `[serve.iroh]` selects.                                                                 | None (`clear_address_lookup()`).                             |
+| Phone pairing (`thegn pair phone`)      | `crates/thegn-host/src/cmd/pair.rs`                                                                                  | Same as the control listener it pairs with.                                                             | None. The invitation carries the paths.                      |
 
 Points to note:
 
-- Phones do not use an iroh relay today. Phone pairing is bearer-token HTTP, and the iroh direct
-  control path refuses relay addresses.
-- The only relayed path is the opt-in call-home listener. The host must be built with the `iroh`
+- Phones pair over iroh. `thegn pair phone` prints an invitation with the control listener's endpoint
+  id, direct addresses and relay URLs. A phone code cannot be redeemed over HTTP.
+- A phone uses a relay only when its invitation lists one: from `thegn serve --iroh-relay` (dev
+  channel only) or from `--relay-url`.
+- The call-home listener is opt-in. The host must be built with the `iroh`
   feature and started with `THEGN_IROH=1` (`crates/thegn-host/src/iroh_home.rs`). The end-to-end
   Fly call-home path also needs a sandbox image containing the `tg-agent` dialer. The current Fly
   image boots `sshd` and does not include `tg-agent`; the ignored live test requires a suitable image
   through `FLY_IMAGE` (`crates/thegn-svc/tests/iroh_fly_live.rs`).
-- **There is no relay config key.** No `relay = "n0"` key exists, and the n0 preset is hard-coded at
+- **Call-home has no relay config key.** `[serve.iroh] relay` and `relay_urls` select relays for the
+  control listener only. For call-home the n0 preset is hard-coded at
   `iroh_reach.rs` (`Endpoint::builder(iroh::endpoint::presets::N0)`). A key such as
   `[iroh] relay = "n0" | "disabled" | "<url>"` is planned as a follow-up (see the end of this page).
-  Until it lands, a self-hosted relay cannot be selected without a code change.
+  Until it lands, a self-hosted relay cannot be selected for call-home without a code change.
 - The sandbox-side dialer (`thegn-agent`) is not in this workspace. Its relay settings are
   _unverified_.
 
@@ -73,8 +77,8 @@ Read them before you rely on the default for anything sensitive.
 ### If n0 is down
 
 Only connections that need the relay path fail. Connections that already found a direct path keep
-working, and direct control never uses a relay. A new call-home connection between two peers behind
-NAT may fail to start while n0 relays or lookup are unreachable.
+working, and `thegn serve --iroh-direct` never uses a relay. A new call-home connection between two
+peers behind NAT may fail to start while n0 relays or lookup are unreachable.
 
 ## Optional: a self-hosted relay
 
@@ -177,9 +181,8 @@ uses TLS-ALPN-01 on the TLS listener. Port 80 serves the captive portal in TLS m
 
 - The relay only ever sees ciphertext, so an unknown client cannot read thegn traffic.
 - A client's endpoint id is not known until it connects, and the relay runs on another machine.
-- `thegn pair list --json` prints no endpoint ids (`pairing_id`, `kind`, `scopes`, `label`,
-  `parent_id` and timestamps only). Only `thegn pair direct new --endpoint-id` takes an iroh id,
-  and that id is the daemon's.
+- `thegn pair list --json` shows a client endpoint id (`bound_peer`) for phone tokens only. The
+  `--endpoint-id` of `thegn pair direct new` and `thegn pair phone` is the daemon's.
 - `access` is read once at startup (`main.rs`, `relay_config.access = cfg.access...`). Changing an
   allowlist needs a relay restart. `cert_mode = "Reloading"` reloads certificates only.
 
@@ -225,11 +228,11 @@ Not needed for the default. If you self-host:
    `iroh_reach.rs`. This follow-up is not filed yet; it must preserve the distinction between the
    relay map and address lookup, since changing the relay map alone leaves the n0 publisher and
    resolvers enabled. The selector should affect only the opt-in call-home endpoint. Enroll the
-   daemon and each sandbox endpoint that will actually use the relay; direct-control and phone
-   pairing endpoints do not use it today. Needs code.
+   daemon and each sandbox endpoint that will actually use the relay; the control
+   listener, which phones pair with, already has its own `[serve.iroh]` selector. Needs code.
 2. Only if an allowlist is ever wanted: record each redeeming call-home client's iroh endpoint id,
    expose those ids in the appropriate endpoint inventory, and add an allowlist export command.
-   Phone pairing does not currently use iroh. Needs code.
+   Phone tokens already record theirs as `bound_peer`. Needs code.
 
 ## Unverified
 
