@@ -49,6 +49,11 @@ and load limits after queue admission and refuses to start when a measurement
 is unavailable, free RAM or disk is below its floor, or load reaches its
 ceiling.
 
+While a job runs on a Mac, thegn holds `caffeinate` so idle sleep does not
+suspend it. `thegn doctor` warns when the Mac has system sleep enabled, since
+it cannot accept a job while asleep; `sudo pmset -a sleep 0` turns idle sleep
+off. Closing a laptop's lid still sleeps the Mac.
+
 ## Linux box
 
 For a Linux machine, ensure SSH and Podman or Docker are available to the

@@ -99,6 +99,11 @@ echo dequeued
 /// target-dir key, then the recipe argv. The output is appended to `log`; the
 /// exit status is written to `exit` (atomically) when it finishes, after which
 /// the lock and the queue entry are released.
+///
+/// Where `caffeinate` exists (macOS), it holds off idle sleep for as long as
+/// the job's pid lives, including the wait for the work-tree lock. The job is
+/// detached, so no open SSH session can be relied on for that. It exits on its
+/// own when the job does, and shares the job's process group for `kill`.
 pub fn launch() -> String {
     format!(
         r#"{PRELUDE}{REMOTE_PATH_PRELUDE}fail() {{ echo "launch-failed: $1"; exit 125; }}
@@ -130,6 +135,9 @@ if [ -e "$run/cancel" ]; then
     rm -f "$entry"
     git --git-dir="$repo" update-ref -d "refs/thegn/jobs/$job" 2>/dev/null
     exit 0
+fi
+if command -v caffeinate >/dev/null 2>&1; then
+    caffeinate -i -w $$ </dev/null >/dev/null 2>&1 &
 fi
 ( while [ -e "$run/running" ]; do touch "$entry" 2>/dev/null; sleep 20; done ) </dev/null >/dev/null 2>&1 &
 hb=$!
@@ -335,7 +343,9 @@ exit 0
 }
 
 /// Doctor probe: is the state directory writable, is git there, is cargo
-/// there, and how much disk is free. No arguments.
+/// there, how much disk is free and, on a Mac, after how many idle minutes the
+/// system sleeps under the active power settings (`SLEEP_MIN`, 0 for never;
+/// omitted when `pmset` is missing or reports no figure). No arguments.
 pub fn check() -> String {
     format!(
         r#"{PRELUDE}{REMOTE_PATH_PRELUDE}if mkdir -p "$base/repos" 2>/dev/null && t="$base/repos/.w$$" && : >"$t" 2>/dev/null; then
@@ -346,6 +356,9 @@ fi
 if git --version >/dev/null 2>&1; then echo GIT; else echo NOGIT; fi
 if cargo --version >/dev/null 2>&1; then echo CARGO; else echo NOCARGO; fi
 df -Pk "$base" 2>/dev/null | awk 'NR==2 {{ print "FREE_KB " $4 }}'
+if command -v pmset >/dev/null 2>&1; then
+    pmset -g 2>/dev/null | awk '$1 == "SleepDisabled" && $2 == 1 {{ off = 1 }} $1 == "sleep" {{ m = $2 }} END {{ if (off) m = 0; if (m != "") print "SLEEP_MIN " m }}'
+fi
 exit 0
 "#
     )

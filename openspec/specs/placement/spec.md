@@ -1084,6 +1084,25 @@ remote status files SHALL be retained for recovery.
 - **WHEN** the runner observes the recipe's exit status
 - **THEN** it persists that status before cleanup, and retrying cleanup is safe
 
+### Requirement: A Mac builder stays awake while an SSH job runs
+
+When the builder provides `caffeinate`, the SSH runner SHALL hold an idle-sleep
+assertion tied to the job's process from before the checkout until that process
+exits. A builder without `caffeinate` SHALL run the job unchanged. The doctor
+probe SHALL warn when a builder's active power settings enable system sleep, and
+that warning SHALL NOT mark the builder unhealthy.
+
+#### Scenario: A job runs on a Mac builder
+
+- **WHEN** a launched job runs on a builder that has `caffeinate`
+- **THEN** `caffeinate -i -w` runs with the job's pid and ends when the job ends
+
+#### Scenario: Doctor probes a Mac with system sleep enabled
+
+- **WHEN** `pmset -g` on the builder reports a nonzero system sleep timer and
+  sleep is not disabled system-wide
+- **THEN** the builder's doctor line warns that system sleep is enabled
+
 ### Requirement: SSH job state is private and an unconfirmed job retains capacity
 
 SSH selected jobs SHALL use the effective host binding, with a defined named

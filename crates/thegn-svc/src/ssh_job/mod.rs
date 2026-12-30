@@ -1328,6 +1328,9 @@ pub struct CheckReport {
     pub git: bool,
     pub cargo: bool,
     pub free_kb: Option<u64>,
+    /// Idle minutes before a Mac builder sleeps; 0 is never, `None` unknown or
+    /// not a Mac.
+    pub sleep_min: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -1354,6 +1357,8 @@ impl CheckReport {
                     if let Some(kb) = other.strip_prefix("FREE_KB ") {
                         // An unparseable figure reads as unknown, not as zero.
                         report.free_kb = kb.trim().parse().map(Some).unwrap_or_default();
+                    } else if let Some(minutes) = other.strip_prefix("SLEEP_MIN ") {
+                        report.sleep_min = minutes.trim().parse().map(Some).unwrap_or_default();
                     }
                 }
             }
@@ -1390,6 +1395,11 @@ impl CheckReport {
         }
         if !self.cargo {
             line.push_str(", cargo not on PATH");
+        }
+        if let Some(minutes) = self.sleep_min.filter(|minutes| *minutes > 0) {
+            line.push_str(&format!(
+                ", WARNING: system sleep enabled (after {minutes} idle min; `sudo pmset -a sleep 0` disables it)"
+            ));
         }
         line
     }

@@ -42,6 +42,24 @@ own:
   disk at boot, and the agent starts after that login.
 - Optionally run `sudo pmset -a autorestart 1` so the Mac powers back on after a power failure.
 
+### Keeping the Mac awake
+
+A Mac that goes to sleep stops serving and suspends any build running on it. Turn idle system sleep
+off on a Mac that hosts the agent or runs SSH jobs:
+
+```sh
+sudo pmset -a sleep 0      # never sleep when idle, on any power source; the display may still sleep
+pmset -g                   # check: the "sleep" line reads 0
+```
+
+While an SSH job runs, thegn also holds `caffeinate -i` for that job, so idle sleep does not
+interrupt it. `pmset -g assertions` lists it. That covers the job only: once it ends, a Mac with
+sleep enabled can sleep again, and the next job or client cannot reach it until it wakes. `smoke.sh`
+and `thegn doctor` warn when system sleep is enabled.
+
+Closing a laptop's lid still sleeps the Mac, even with `sleep 0` or a running job. Keep the lid
+open.
+
 ### Why the key is read through `/usr/bin/security`
 
 The `keychain:` key source runs `/usr/bin/security find-generic-password -s thegn-seal -a <account>
@@ -111,6 +129,9 @@ running. The restart check terminates the launchd server briefly.
 4. every TCP listener of the server is on loopback or the tailnet;
 5. `thegn secret seal`, run with the agent's environment, unlocks the sealed store with the key from
    the login Keychain.
+
+It also warns, without failing, when system sleep is enabled (see
+[Keeping the Mac awake](#keeping-the-mac-awake)).
 
 `smoke.sh --restart-check` also sends SIGTERM to the server and waits for launchd to restart it and
 for it to be ready again. Run `smoke.sh` again after a reboot and automatic login to confirm the
