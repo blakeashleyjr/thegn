@@ -1168,9 +1168,6 @@ that cannot be read count against every account.
 VPS and Fly creates also refuse a name that already has a ledger record. If a
 create response was lost, retry only after the reaper reconciles the record or
 you destroy the sandbox; the existing intent prevents a duplicate billable VM.
-If the provider already lists a VPS whose create was interrupted, ensuring it
-again waits for it to boot and finishes the record; an instance created by
-another thegn controller is refused.
 On the dev channel, `max_lifetime_secs` is enforced by the Fly and VPS reapers
 (Hetzner and DigitalOcean); Vercel has a background lifetime reaper, and
 Sprites has an opt-in reaper. Providers without a lifetime reaper, such as
