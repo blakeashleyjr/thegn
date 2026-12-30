@@ -3699,114 +3699,16 @@ impl DaemonService {
     }
 }
 
+// ControlApi bodies by domain (THE-4491). The trait impl below only delegates for
+// these five domains; other methods may still have inline bodies.
+mod automations;
+mod dispatch;
+mod issues;
+mod sessions;
+mod worktrees;
+
 impl ControlApi for DaemonService {
-    fn split<'a>(
-        &'a self,
-        session: &'a str,
-        _dir: thegn_svc::control::SplitDir,
-        spec: OpenSpec,
-    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
-        Box::pin(async move {
-            let target = self
-                .list_sessions()
-                .await?
-                .into_iter()
-                .find(|info| info.id == session && info.exited_at_ms.is_none())
-                .ok_or_else(|| ControlError::NotFound(format!("session {session}")))?;
-            let sibling = thegn_svc::control::split_spec(spec.clone(), target.clone());
-            check_pty_size(sibling.rows, sibling.cols)?;
-            if !self.accepting.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(ControlError::Conflict("daemon is shutting down".into()));
-            }
-            // Hold the migration fence before any config or placement resolution,
-            // through `open`'s registration, so the target cannot migrate in the gap.
-            let _migration_guard = thegn_core::profile::acquire_session_open_guard_at(
-                &self.profile_root,
-                sibling.worktree.as_deref().or(sibling.cwd.as_deref()),
-            )
-            .map_err(|error| ControlError::Conflict(error.to_string()))?;
-
-            let Some(worktree) = sibling.worktree.as_deref() else {
-                return self.open(local_split_shell(sibling)).await;
-            };
-            let worktree = worktree.to_string();
-            let snapshot = self.config.clone();
-            let shared_db = self.db.clone();
-            let placement_worktree = worktree.clone();
-            let placement = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                let db = {
-                    let db = shared_db
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("daemon db lock poisoned"))?;
-                    db.open_peer()?
-                };
-                let cfg = crate::config_source::fresh(&snapshot)
-                    .map_err(anyhow::Error::msg)?
-                    .unwrap_or_else(|| thegn_core::config::Config::clone(&snapshot));
-                let (remote, target_workdir) = split_placement_is_remote(&cfg, &db, &placement_worktree)?;
-                Ok((cfg, remote, target_workdir))
-            })
-            .await
-            .map_err(|error| {
-                tracing::warn!(target: "thegn::daemon", error = %error, "split placement task failed");
-                map_launch_resolution_error(anyhow::anyhow!("split placement task failed"))
-            })?
-            .map_err(|error| {
-                tracing::warn!(target: "thegn::daemon", error = %error, "split placement resolution failed");
-                map_launch_resolution_error(error)
-            })?;
-            if !placement.1 {
-                return self.open(local_split_shell(sibling)).await;
-            }
-
-            let command = (!spec.argv.is_empty()).then(|| {
-                format!(
-                    "exec {}",
-                    spec.argv
-                        .iter()
-                        .map(|arg| thegn_core::util::sh_quote(arg))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )
-            });
-            let identity = format!("thegn-split-{}", fresh_id());
-            let launch_worktree = worktree.clone();
-            let requested_cwd = spec.cwd.clone().or(placement.2);
-            let requested_env = spec.env.clone();
-            let launch = tokio::task::spawn_blocking(move || {
-                resolve_split_launch(
-                    command.as_deref(),
-                    requested_cwd.as_deref(),
-                    &requested_env,
-                    &identity,
-                    |extras| {
-                        crate::agent::launch_spec_center_with(
-                            &placement.0,
-                            &launch_worktree,
-                            None,
-                            "shell",
-                            extras,
-                        )
-                    },
-                )
-            })
-            .await
-            .map_err(|error| {
-                tracing::warn!(target: "thegn::daemon", error = %error, "split launch task failed");
-                map_launch_resolution_error(anyhow::anyhow!("split launch task failed"))
-            })?
-            .map_err(|error| {
-                tracing::warn!(target: "thegn::daemon", error = %error, "split launch resolution failed");
-                map_launch_resolution_error(error)
-            })?;
-            if !launch.remote {
-                return Err(map_launch_resolution_error(anyhow::anyhow!(
-                    "remote split placement resolved to a local launch"
-                )));
-            }
-            self.open(remote_split_spec(sibling, launch)).await
-        })
-    }
+    // --- sessions (service/sessions.rs) ---
 
     fn admit_layout<'a>(
         &'a self,
@@ -3814,7 +3716,147 @@ impl ControlApi for DaemonService {
         client_id: &'a str,
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<u64>> {
-        Box::pin(self.admit_layout(ctx, client_id, session))
+        self.admit_layout_impl(ctx, client_id, session)
+    }
+
+    fn apply_shared_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        update: LayoutUpdate,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        self.apply_shared_layout_impl(ctx, update)
+    }
+
+    fn attach<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        self.attach_impl(client_id, session, kind, rows, cols, history)
+    }
+
+    fn attach_admission(&self) -> Option<&thegn_svc::control::stream_guard::AttachAdmission> {
+        self.attach_admission_impl()
+    }
+
+    fn attach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        self.attach_as_impl(principal, client_id, session, kind, rows, cols, history)
+    }
+
+    fn detach<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_impl(client_id, session)
+    }
+
+    fn detach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_as_impl(principal, client_id, session)
+    }
+
+    fn detach_attachment<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_attachment_impl(client_id, session, attachment_id)
+    }
+
+    fn detach_attachment_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_attachment_as_impl(principal, client_id, session, attachment_id)
+    }
+
+    fn detach_subscription<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_impl(client_id, session, subscription)
+    }
+
+    fn detach_subscription_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as_impl(principal, client_id, session, subscription)
+    }
+
+    fn feed_admission(&self) -> Option<&thegn_svc::control::stream_guard::FeedAdmission> {
+        self.feed_admission_impl()
+    }
+
+    fn fork(&self, spec: ForkSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        self.fork_impl(spec)
+    }
+
+    fn kill<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
+        self.kill_impl(session)
+    }
+
+    fn lead_input_precheck<'a>(
+        &'a self,
+        session: &'a str,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.lead_input_precheck_impl(session, caller)
+    }
+
+    fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
+        self.list_sessions_impl()
+    }
+
+    fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        self.open_impl(spec)
+    }
+
+    fn open_confined(
+        &self,
+        spec: OpenSpec,
+        caller: LeadCaller,
+    ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
+        self.open_confined_impl(spec, caller)
+    }
+
+    fn paste<'a>(&'a self, session: &'a str, text: String) -> BoxFuture<'a, ControlResult<()>> {
+        self.paste_impl(session, text)
+    }
+
+    fn record_session<'a>(
+        &'a self,
+        session: &'a str,
+        spec: RecordSpec,
+    ) -> BoxFuture<'a, ControlResult<RecordStatus>> {
+        self.record_session_impl(session, spec)
     }
 
     fn release_layout<'a>(
@@ -3824,24 +3866,16 @@ impl ControlApi for DaemonService {
         session: &'a str,
         admission_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
-        self.release_layout(ctx, client_id, session, admission_id);
-        Box::pin(async { Ok(()) })
+        self.release_layout_impl(ctx, client_id, session, admission_id)
     }
 
-    fn shared_layout<'a>(
+    fn resize<'a>(
         &'a self,
-        ctx: &'a thegn_svc::control::auth::AuthCtx,
         session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
-        Box::pin(self.shared_layout_read(ctx, session))
-    }
-
-    fn apply_shared_layout<'a>(
-        &'a self,
-        ctx: &'a thegn_svc::control::auth::AuthCtx,
-        update: LayoutUpdate,
-    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
-        Box::pin(self.shared_layout_write(ctx, update))
+        rows: u16,
+        cols: u16,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.resize_impl(session, rows, cols)
     }
 
     fn search_sessions<'a>(
@@ -3850,169 +3884,7 @@ impl ControlApi for DaemonService {
         worktree: Option<&'a str>,
         regex: bool,
     ) -> BoxFuture<'a, ControlResult<SessionSearchReply>> {
-        Box::pin(async move {
-            let sessions = self.sessions.lock().await;
-            let targets: Vec<(String, Option<String>, mpsc::Sender<SessionMsg>)> = sessions
-                .values()
-                .filter(|entry| {
-                    session_search_scope_matches(worktree, entry.meta.worktree.as_deref())
-                })
-                .map(|entry| {
-                    (
-                        entry.meta.id.clone(),
-                        entry.meta.worktree.clone(),
-                        entry.msg_tx.clone(),
-                    )
-                })
-                .collect();
-            drop(sessions);
-
-            let mut hits = Vec::new();
-            let mut histories = Vec::new();
-            // Every actor is asked at once, each under its own deadline, so one
-            // wedged session costs at most one timeout and never the request.
-            let replies = futures::future::join_all(targets.into_iter().map(
-                |(session_id, worktree, tx)| async move {
-                    let ask = async {
-                        let (reply_tx, reply_rx) = oneshot::channel();
-                        tx.send(SessionMsg::SearchHistory { reply: reply_tx })
-                            .await
-                            .ok()?;
-                        reply_rx.await.ok()
-                    };
-                    let reply = tokio::time::timeout(SESSION_SEARCH_ACTOR_TIMEOUT, ask).await;
-                    (session_id, worktree, reply)
-                },
-            ))
-            .await;
-            let mut missed_actor = false;
-            for (session_id, worktree, reply) in replies {
-                match reply {
-                    Ok(Some(history)) => histories.push((session_id, worktree, history, None)),
-                    // The actor ended mid-search: its tombstone tail below
-                    // stands in for it.
-                    Ok(None) => {}
-                    Err(_) => {
-                        tracing::warn!(
-                            target: "thegn::daemon",
-                            session = %session_id,
-                            "sessions.search skipped an actor that did not answer in time"
-                        );
-                        missed_actor = true;
-                    }
-                }
-            }
-            // Tombstones already retain a small, bounded plain-text tail. Add
-            // that existing memory to the same off-loop matcher; do not read
-            // recordings or create any new persistent history here.
-            let tombstones: Vec<_> = self
-                .tombs
-                .lock()
-                .await
-                .iter(now_ms())
-                .filter(|(_, tomb)| {
-                    session_search_scope_matches(worktree, tomb.meta.worktree.as_deref())
-                })
-                .map(|(_, tomb)| {
-                    (
-                        tomb.meta.id.clone(),
-                        tomb.meta.worktree.clone(),
-                        tomb.exited_at_ms,
-                        tomb.history_tail.clone(),
-                    )
-                })
-                .collect();
-            let existing: std::collections::HashSet<String> =
-                histories.iter().map(|(id, _, _, _)| id.clone()).collect();
-            for (session_id, worktree, closed_at_ms, lines) in tombstones {
-                if existing.contains(&session_id) {
-                    continue;
-                }
-                let mut history = thegn_core::history::HistoryBuffer::new(lines.len().max(1));
-                for line in lines {
-                    // Tombstones do not retain per-line clocks. The result
-                    // reports the exact close time separately and omits the
-                    // unavailable capture time.
-                    history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
-                }
-                histories.push((session_id, worktree, history, Some(closed_at_ms)));
-            }
-            let query = query.to_string();
-            let regex_mode = regex;
-            let max_results = self
-                .config
-                .search
-                .max_results
-                .clamp(1, SESSION_SEARCH_MAX_RESULTS);
-            tokio::task::spawn_blocking(move || {
-                let mut bytes = 0usize;
-                let mut metadata = Vec::with_capacity(histories.len());
-                let mut owned_sources = Vec::with_capacity(histories.len());
-                for (index, (session_id, worktree, history, closed_at_ms)) in
-                    histories.into_iter().enumerate()
-                {
-                    let Ok(pane_id) = u32::try_from(index) else {
-                        break;
-                    };
-                    let label = worktree.as_deref().unwrap_or("workspace").to_string();
-                    metadata.push((session_id, worktree, closed_at_ms));
-                    owned_sources.push((pane_id, label, history));
-                }
-                let sources: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = owned_sources
-                    .iter()
-                    .map(|(id, label, history)| (*id, label.as_str(), history))
-                    .collect();
-                let mut engine = thegn_core::search::SearchEngine::new(
-                    thegn_core::search::SearchScope::Workspace,
-                    max_results,
-                );
-                if regex_mode {
-                    engine.queue_mode(thegn_core::search::MatchMode::Regex);
-                }
-                engine.set_query(&query, &sources);
-                if let Some(error) = engine.error() {
-                    return Err(ControlError::InvalidArgument(error.to_string()));
-                }
-                let mut truncated = engine.truncated() || missed_actor;
-                for matched in engine.matches() {
-                    let Some((session_id, worktree, closed_at_ms)) =
-                        metadata.get(matched.pane_id as usize)
-                    else {
-                        continue;
-                    };
-                    let captured_at_ms = closed_at_ms
-                        .is_none()
-                        .then(|| {
-                            matched
-                                .captured_at
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .ok()
-                                .map(|duration| {
-                                    duration.as_millis().min(u128::from(u64::MAX)) as u64
-                                })
-                        })
-                        .flatten();
-                    let closed_at_ms = (*closed_at_ms).and_then(|ms| u64::try_from(ms).ok());
-                    let hit = SessionSearchHit {
-                        session_id: session_id.clone(),
-                        worktree: worktree.clone(),
-                        pane: session_id.clone(),
-                        line: redact_session_search_line(&matched.line),
-                        captured_at_ms,
-                        closed_at_ms,
-                    };
-                    if !admit_session_search_hit(&mut hits, &mut bytes, hit)
-                        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
-                    {
-                        truncated = true;
-                        break;
-                    }
-                }
-                Ok(SessionSearchReply { hits, truncated })
-            })
-            .await
-            .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
-        })
+        self.search_sessions_impl(query, worktree, regex)
     }
 
     fn search_tombstones<'a>(
@@ -4021,143 +3893,362 @@ impl ControlApi for DaemonService {
         worktree: Option<&'a str>,
         regex: bool,
     ) -> BoxFuture<'a, ControlResult<TombstoneSearchReply>> {
-        Box::pin(async move {
-            if let Some(worktree) = worktree {
-                self.confine_worktree(worktree).await?;
-            }
-            // A session actor buries its tombstone before removing its live
-            // entry. Hold both maps while taking this snapshot so that overlap
-            // is consistently treated as live and cannot produce an
-            // immediately-unresolvable search result.
-            let sessions = self.sessions.lock().await;
-            let tombstones: Vec<_> = self
-                .tombs
-                .lock()
-                .await
-                .iter(now_ms())
-                .filter(|(id, _)| !sessions.contains_key(*id))
-                .filter(|(_, tomb)| {
-                    session_search_scope_matches(worktree, tomb.meta.worktree.as_deref())
-                })
-                .filter_map(|(_, tomb)| {
-                    let closed_at_ms = u64::try_from(tomb.exited_at_ms).ok()?;
-                    Some((
-                        tomb.meta.id.clone(),
-                        tomb.meta.worktree.clone(),
-                        tomb.meta.program.clone(),
-                        closed_at_ms,
-                        tomb.history_tail.clone(),
-                    ))
-                })
-                .collect();
-            drop(sessions);
-            let query = query.to_string();
-            let regex_mode = regex;
-            let daemon_id = self.daemon_id.clone();
-            let max_results = self
-                .config
-                .search
-                .max_results
-                .clamp(1, SESSION_SEARCH_MAX_RESULTS);
-            tokio::task::spawn_blocking(move || {
-                let mut metadata = Vec::with_capacity(tombstones.len());
-                let mut owned_sources = Vec::with_capacity(tombstones.len());
-                for (index, (session_id, worktree, label, closed_at_ms, lines)) in
-                    tombstones.into_iter().enumerate()
-                {
-                    let Ok(pane_id) = u32::try_from(index) else {
-                        break;
-                    };
-                    let mut history = thegn_core::history::HistoryBuffer::new(lines.len().max(1));
-                    for line in lines {
-                        history.push_line_at(line, std::time::SystemTime::UNIX_EPOCH);
-                    }
-                    metadata.push((session_id, worktree, label, closed_at_ms));
-                    owned_sources.push((pane_id, history));
-                }
-                let sources: Vec<(u32, &str, &thegn_core::history::HistoryBuffer)> = owned_sources
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (id, history))| (*id, metadata[index].2.as_str(), history))
-                    .collect();
-                let mut engine = thegn_core::search::SearchEngine::new(
-                    thegn_core::search::SearchScope::Workspace,
-                    max_results,
-                );
-                if regex_mode {
-                    engine.queue_mode(thegn_core::search::MatchMode::Regex);
-                }
-                engine.set_query(&query, &sources);
-                if let Some(error) = engine.error() {
-                    return Err(ControlError::InvalidArgument(error.to_string()));
-                }
-                let mut hits = Vec::new();
-                let mut bytes = 0usize;
-                let mut truncated = engine.truncated();
-                for matched in engine.matches() {
-                    let Some((session_id, worktree, label, closed_at_ms)) =
-                        metadata.get(matched.pane_id as usize)
-                    else {
-                        continue;
-                    };
-                    let hit = TombstoneSearchHit {
-                        session_id: session_id.clone(),
-                        worktree: worktree.clone(),
-                        pane: session_id.clone(),
-                        label: label.clone(),
-                        line: redact_session_search_line(&matched.line),
-                        closed_at_ms: *closed_at_ms,
-                        locator: TombstoneMatchLocator {
-                            daemon_id: daemon_id.clone(),
-                            session_id: session_id.clone(),
-                            closed_at_ms: *closed_at_ms,
-                            line_index: matched.line_idx,
-                        },
-                    };
-                    if !admit_tombstone_search_hit(&mut hits, &mut bytes, hit)
-                        .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
-                    {
-                        truncated = true;
-                        break;
-                    }
-                }
-                Ok(TombstoneSearchReply { hits, truncated })
-            })
-            .await
-            .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?
-        })
+        self.search_tombstones_impl(query, worktree, regex)
+    }
+
+    fn send_input<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.send_input_impl(session, bytes)
+    }
+
+    fn send_input_confined<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.send_input_confined_impl(session, bytes, caller)
+    }
+
+    fn send_input_sequenced<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        seq: u64,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<u64>> {
+        self.send_input_sequenced_impl(principal, client_id, session, seq, bytes)
+    }
+
+    fn send_typed_input<'a>(
+        &'a self,
+        session: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.send_typed_input_impl(session, bytes)
+    }
+
+    fn session_facts<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<SessionFacts>> {
+        self.session_facts_impl(session)
+    }
+
+    fn shared_layout<'a>(
+        &'a self,
+        ctx: &'a thegn_svc::control::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
+        self.shared_layout_impl(ctx, session)
+    }
+
+    fn snapshot<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<EventFrame>> {
+        self.snapshot_impl(session)
+    }
+
+    fn split<'a>(
+        &'a self,
+        session: &'a str,
+        _dir: thegn_svc::control::SplitDir,
+        spec: OpenSpec,
+    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+        self.split_impl(session, _dir, spec)
     }
 
     fn tombstone_replay_tail(
         &self,
         locator: TombstoneMatchLocator,
     ) -> BoxFuture<'_, ControlResult<TombstoneReplayTail>> {
-        Box::pin(async move {
-            if locator.daemon_id != self.daemon_id {
-                return Err(DaemonService::not_found(&locator.session_id));
-            }
-            let sessions = self.sessions.lock().await;
-            if sessions.contains_key(&locator.session_id) {
-                return Err(DaemonService::not_found(&locator.session_id));
-            }
-            let tombstones = self.tombs.lock().await;
-            let Some(tombstone) = tombstones.get(&locator.session_id, now_ms()) else {
-                return Err(DaemonService::not_found(&locator.session_id));
-            };
-            let closed_at_ms = u64::try_from(tombstone.exited_at_ms)
-                .map_err(|_| DaemonService::not_found(&locator.session_id))?;
-            if closed_at_ms != locator.closed_at_ms
-                || locator.line_index >= tombstone.history_tail.len()
-            {
-                return Err(DaemonService::not_found(&locator.session_id));
-            }
-            Ok(TombstoneReplayTail {
-                session_id: locator.session_id,
-                closed_at_ms,
-                lines: tombstone.history_tail.clone(),
-                match_line_index: locator.line_index,
-            })
-        })
+        self.tombstone_replay_tail_impl(locator)
+    }
+
+    fn wait<'a>(
+        &'a self,
+        session: &'a str,
+        cond: WaitCondition,
+        timeout_ms: Option<i64>,
+    ) -> BoxFuture<'a, ControlResult<WaitOutcome>> {
+        self.wait_impl(session, cond, timeout_ms)
+    }
+
+    // --- worktrees (service/worktrees.rs) ---
+
+    fn folder_assign(
+        &self,
+        req: thegn_svc::control::FolderAssignReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        self.folder_assign_impl(req)
+    }
+
+    fn list_worktrees(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::WorktreeInfo>>> {
+        self.list_worktrees_impl()
+    }
+
+    fn open_editor(&self, target: EditorTarget) -> BoxFuture<'_, ControlResult<()>> {
+        self.open_editor_impl(target)
+    }
+
+    fn open_worktree<'a>(
+        &'a self,
+        repo: &'a str,
+        branch: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.open_worktree_impl(repo, branch)
+    }
+
+    fn set_worktree_sandbox_profile(
+        &self,
+        req: thegn_svc::control::SandboxProfileSetReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SandboxProfileReply>> {
+        self.set_worktree_sandbox_profile_impl(req)
+    }
+
+    fn worktree_create(
+        &self,
+        req: thegn_svc::control::WorktreeCreateReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
+        self.worktree_create_impl(req)
+    }
+
+    fn worktree_remove(
+        &self,
+        req: thegn_svc::control::WorktreeRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeRemoveReply>> {
+        self.worktree_remove_impl(req)
+    }
+
+    fn worktree_rename(
+        &self,
+        req: thegn_svc::control::WorktreeRenameReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
+        self.worktree_rename_impl(req)
+    }
+
+    fn worktree_sandbox_profile(
+        &self,
+        query: thegn_svc::control::SandboxProfileQuery,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SandboxProfileReply>> {
+        self.worktree_sandbox_profile_impl(query)
+    }
+
+    fn zone_assign(
+        &self,
+        req: thegn_svc::control::ZoneAssignReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneAssignReply>> {
+        self.zone_assign_impl(req)
+    }
+
+    fn zone_list(
+        &self,
+        req: thegn_svc::control::ZoneListReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneListReply>> {
+        self.zone_list_impl(req)
+    }
+
+    // --- dispatch (service/dispatch.rs) ---
+
+    fn dispatch_note(
+        &self,
+        id: i64,
+        req: thegn_svc::control::DispatchWorkerWriteReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::DispatchNoteReply>> {
+        self.dispatch_note_impl(id, req)
+    }
+
+    fn dispatch_put(
+        &self,
+        req: thegn_svc::control::DispatchPutReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_core::issue::AgentDispatch>> {
+        self.dispatch_put_impl(req)
+    }
+
+    fn dispatch_put_confined(
+        &self,
+        req: thegn_svc::control::DispatchPutReq,
+        _caller: LeadCaller,
+    ) -> BoxFuture<'_, ControlResult<thegn_core::issue::AgentDispatch>> {
+        self.dispatch_put_confined_impl(req, _caller)
+    }
+
+    fn dispatch_report(
+        &self,
+        id: i64,
+        req: thegn_svc::control::DispatchWorkerWriteReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::DispatchReportReply>> {
+        self.dispatch_report_impl(id, req)
+    }
+
+    fn dispatch_set_status(
+        &self,
+        id: i64,
+        status: thegn_core::issue::AgentDispatchStatus,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        self.dispatch_set_status_impl(id, status)
+    }
+
+    fn dispatch_set_status_led(
+        &self,
+        id: i64,
+        status: thegn_core::issue::AgentDispatchStatus,
+        lead: thegn_svc::control::DispatchLeadReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        self.dispatch_set_status_led_impl(id, status, lead)
+    }
+
+    fn dispatches_list(
+        &self,
+        before: Option<i64>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlResult<DispatchPage>> {
+        self.dispatches_list_impl(before, limit)
+    }
+
+    // --- issues (service/issues.rs) ---
+
+    fn issues_comment<'a>(
+        &'a self,
+        id: &'a str,
+        body: &'a str,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.issues_comment_impl(id, body, repo, account)
+    }
+
+    fn issues_comment_confined<'a>(
+        &'a self,
+        id: &'a str,
+        body: &'a str,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.issues_comment_confined_impl(id, body, repo, account, caller)
+    }
+
+    fn issues_create<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.issues_create_impl(draft, repo, account)
+    }
+
+    fn issues_create_confined<'a>(
+        &'a self,
+        draft: &'a thegn_core::issue::IssueDraft,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.issues_create_confined_impl(draft, repo, account, caller)
+    }
+
+    fn issues_get<'a>(
+        &'a self,
+        id: &'a str,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::IssueDetail>> {
+        self.issues_get_impl(id, repo, account)
+    }
+
+    fn issues_list<'a>(
+        &'a self,
+        filter: &'a thegn_core::issue::IssueFilter,
+        repo: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<IssueListing>> {
+        self.issues_list_impl(filter, repo)
+    }
+
+    fn issues_update<'a>(
+        &'a self,
+        id: &'a str,
+        patch: &'a thegn_core::issue::IssuePatch,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.issues_update_impl(id, patch, repo, account)
+    }
+
+    fn issues_update_confined<'a>(
+        &'a self,
+        id: &'a str,
+        patch: &'a thegn_core::issue::IssuePatch,
+        repo: Option<&'a str>,
+        account: Option<&'a str>,
+        caller: LeadCaller,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
+        self.issues_update_confined_impl(id, patch, repo, account, caller)
+    }
+
+    // --- automations (service/automations.rs) ---
+
+    fn automations_enable(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.automations_enable_impl(req)
+    }
+
+    fn automations_halt(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.automations_halt_impl(req)
+    }
+
+    fn automations_list(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::AutomationRuleInfo>>> {
+        self.automations_list_impl()
+    }
+
+    fn automations_pause(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.automations_pause_impl(req)
+    }
+
+    fn automations_put(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.automations_put_impl(req)
+    }
+
+    fn automations_resume(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.automations_resume_impl(req)
+    }
+
+    fn automations_rm(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.automations_rm_impl(req)
+    }
+
+    fn automations_runs(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.automations_runs_impl(req)
+    }
+
+    fn automations_test(
+        &self,
+        request: thegn_svc::control::AutomationTestRequest,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::AutomationTestReply>> {
+        self.automations_test_impl(request)
     }
 
     fn search_query(
@@ -4229,549 +4320,6 @@ impl ControlApi for DaemonService {
         })
     }
 
-    fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
-        Box::pin(async move {
-            let daemon_id = self.daemon_id.clone();
-            let leases: Vec<LeaseRow> = self
-                .with_db(move |db| db.leases(&daemon_id))
-                .await
-                .unwrap_or_default();
-            let sessions = self.sessions.lock().await;
-            let mut out: Vec<SessionInfo> = sessions
-                .values()
-                .map(|e| {
-                    let lease = leases
-                        .iter()
-                        .find(|l| l.session_id == e.meta.id && l.kind == "relay")
-                        .and_then(|l| l.expires_at);
-                    let live = e.live.lock().expect("live meta lock");
-                    e.meta.info(&live, lease)
-                })
-                .collect();
-            // The actor buries its tombstone before it leaves the live table,
-            // so an id can briefly be in both maps; live is the fresher row.
-            let live_ids: std::collections::HashSet<String> = sessions.keys().cloned().collect();
-            drop(sessions);
-            // Recently-finished sessions belong in the roster too: a supervisor
-            // asking "which of my workers are done?" must not have to race the
-            // moment of exit. They carry `exited_at_ms`, so a caller that wants
-            // only live sessions filters on it (the split lookup below does).
-            let now = now_ms();
-            let mut tombs = self.tombs.lock().await;
-            tombs.sweep(now);
-            out.extend(
-                tombs
-                    .iter(now)
-                    .filter(|(id, _)| !live_ids.contains(*id))
-                    .map(|(_, t)| t.info()),
-            );
-            drop(tombs);
-            out.sort_by_key(|s| s.created_at_ms);
-            Ok(out)
-        })
-    }
-
-    fn open(&self, spec: OpenSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
-        crate::daemon::producers::rearm_debounced();
-        self.open_with(spec, None)
-    }
-
-    fn open_confined(
-        &self,
-        spec: OpenSpec,
-        caller: LeadCaller,
-    ) -> BoxFuture<'_, ControlResult<SessionInfo>> {
-        self.open_with(spec, Some(caller))
-    }
-
-    fn fork(&self, spec: ForkSpec) -> BoxFuture<'_, ControlResult<SessionInfo>> {
-        super::fork::run(self, spec)
-    }
-
-    fn attach<'a>(
-        &'a self,
-        client_id: &'a str,
-        session: &'a str,
-        kind: AttachKind,
-        rows: u16,
-        cols: u16,
-        history: bool,
-    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
-        // The un-principled entry is the local one (in-process host, tests).
-        self.attach_as(
-            LOCAL_PRINCIPAL,
-            client_id,
-            session,
-            kind,
-            rows,
-            cols,
-            history,
-        )
-    }
-
-    fn attach_as<'a>(
-        &'a self,
-        principal: &'a str,
-        client_id: &'a str,
-        session: &'a str,
-        kind: AttachKind,
-        rows: u16,
-        cols: u16,
-        history: bool,
-    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
-        Box::pin(async move {
-            check_pty_size(rows, cols)?;
-            let tx = self.live_tx(session).await?;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(SessionMsg::Attach {
-                    principal: principal.to_string(),
-                    client_id: client_id.to_string(),
-                    kind,
-                    rows,
-                    cols,
-                    history,
-                    reply: reply_tx,
-                })
-                .await
-                .is_err()
-            {
-                return Err(self.closed_session_error(session).await);
-            }
-            let reply = match reply_rx.await {
-                Ok(reply) => reply?,
-                Err(_) => return Err(self.closed_session_error(session).await),
-            };
-            // Attaching cancels the relay grace period — but ONLY for an
-            // interactive attach. An Observer never resizes the PTY and must not
-            // hold the relay lease open (the AttachKind contract), so a watcher
-            // attaching/detaching must not extend a detached session's life.
-            if !matches!(kind, AttachKind::Observer) {
-                self.on_session_busy(session).await;
-            }
-            Ok(reply)
-        })
-    }
-
-    fn detach<'a>(
-        &'a self,
-        client_id: &'a str,
-        session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, None)
-    }
-
-    fn detach_as<'a>(
-        &'a self,
-        principal: &'a str,
-        client_id: &'a str,
-        session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_subscription_as(principal, client_id, session, None)
-    }
-
-    fn detach_subscription<'a>(
-        &'a self,
-        client_id: &'a str,
-        session: &'a str,
-        subscription: Option<u64>,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, subscription)
-    }
-
-    fn detach_subscription_as<'a>(
-        &'a self,
-        principal: &'a str,
-        client_id: &'a str,
-        session: &'a str,
-        subscription: Option<u64>,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            let tx = self.entry_tx(session).await?;
-            // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-            let _ = tx
-                .send(SessionMsg::Detach {
-                    principal: principal.to_string(),
-                    client_id: client_id.to_string(),
-                    subscription,
-                })
-                .await;
-            Ok(())
-        })
-    }
-
-    fn detach_attachment<'a>(
-        &'a self,
-        client_id: &'a str,
-        session: &'a str,
-        attachment_id: u64,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        self.detach_attachment_as(LOCAL_PRINCIPAL, client_id, session, attachment_id)
-    }
-
-    fn detach_attachment_as<'a>(
-        &'a self,
-        principal: &'a str,
-        client_id: &'a str,
-        session: &'a str,
-        attachment_id: u64,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            let tx = self.entry_tx(session).await?;
-            // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-            let _ = tx
-                .send(SessionMsg::DetachAttachment {
-                    principal: principal.to_string(),
-                    client_id: client_id.to_string(),
-                    attachment_id,
-                })
-                .await;
-            Ok(())
-        })
-    }
-
-    fn send_typed_input<'a>(
-        &'a self,
-        session: &'a str,
-        bytes: Vec<u8>,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            // The user's own keystrokes: record them so an injected send to
-            // this pane waits out an unfinished draft (`thegn_core::input_hold`).
-            let now = std::time::Instant::now();
-            if let Some(entry) = self.sessions.lock().await.get_mut(session) {
-                entry.draft.note_keys(&bytes, now);
-            }
-            self.send_input_unheld(session, bytes).await
-        })
-    }
-
-    fn attach_admission(&self) -> Option<&thegn_svc::control::stream_guard::AttachAdmission> {
-        // Process-global for the same reason as `ws_tickets`: one daemon
-        // process serves exactly one `DaemonService`, and a field would touch
-        // every construction site.
-        static ADMISSION: std::sync::LazyLock<thegn_svc::control::stream_guard::AttachAdmission> =
-            std::sync::LazyLock::new(Default::default);
-        Some(&ADMISSION)
-    }
-
-    fn feed_admission(&self) -> Option<&thegn_svc::control::stream_guard::FeedAdmission> {
-        static ADMISSION: std::sync::LazyLock<thegn_svc::control::stream_guard::FeedAdmission> =
-            std::sync::LazyLock::new(thegn_svc::control::stream_guard::AttachAdmission::feeds);
-        Some(&ADMISSION)
-    }
-
-    fn paste<'a>(&'a self, session: &'a str, text: String) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            if text.len() > thegn_svc::control::MAX_PASTE_BYTES {
-                return Err(ControlError::ResourceExhausted(format!(
-                    "paste exceeds {} bytes",
-                    thegn_svc::control::MAX_PASTE_BYTES
-                )));
-            }
-            // Same takeover rule as `send_input`: a paste is never a
-            // Lead-confined input (the Lead cannot attach), so a human pasting
-            // into a Lead-opened worker takes it over.
-            if let Some(entry) = self.sessions.lock().await.get_mut(session)
-                && entry.lead_opener.take().is_some()
-            {
-                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
-            }
-            let tx = self.live_tx(session).await?;
-            tx.send(SessionMsg::Paste { text })
-                .await
-                .map_err(|_| Self::not_found(session))
-        })
-    }
-
-    fn send_input<'a>(
-        &'a self,
-        session: &'a str,
-        bytes: Vec<u8>,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            self.wait_for_injected_input(session).await;
-            self.send_input_unheld(session, bytes).await
-        })
-    }
-
-    fn lead_input_precheck<'a>(
-        &'a self,
-        session: &'a str,
-        caller: LeadCaller,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            let _mailbox = self.lead_input_precheck(session, b"x\r", &caller).await?;
-            thegn_svc::control::http::audit_lead_allowed(
-                &caller.pairing_id,
-                &caller.label,
-                thegn_core::control::Verb::SendInput,
-                session,
-            );
-            Ok(())
-        })
-    }
-
-    fn send_input_confined<'a>(
-        &'a self,
-        session: &'a str,
-        bytes: Vec<u8>,
-        caller: LeadCaller,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            self.wait_for_injected_input(session).await;
-            let tx = self.lead_input_precheck(session, &bytes, &caller).await?;
-            thegn_svc::control::http::audit_lead_allowed(
-                &caller.pairing_id,
-                &caller.label,
-                thegn_core::control::Verb::SendInput,
-                session,
-            );
-            tx.send(SessionMsg::Stdin(bytes))
-                .await
-                .map_err(|_| Self::not_found(session))
-        })
-    }
-
-    fn send_input_sequenced<'a>(
-        &'a self,
-        principal: &'a str,
-        client_id: &'a str,
-        session: &'a str,
-        seq: u64,
-        bytes: Vec<u8>,
-    ) -> BoxFuture<'a, ControlResult<u64>> {
-        Box::pin(async move {
-            // Same takeover rule as `send_input`: a sequenced input is never a
-            // Lead-confined one, so the user typing through an attach stream
-            // takes the session over and the Lead may no longer type into it.
-            if let Some(entry) = self.sessions.lock().await.get_mut(session)
-                && entry.lead_opener.take().is_some()
-            {
-                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
-            }
-            let tx = self.live_tx(session).await?;
-            let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(SessionMsg::SequencedStdin {
-                principal: principal.to_owned(),
-                client_id: client_id.to_owned(),
-                seq,
-                bytes,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| Self::not_found(session))?;
-            reply_rx.await.map_err(|_| Self::not_found(session))
-        })
-    }
-    fn resize<'a>(
-        &'a self,
-        session: &'a str,
-        rows: u16,
-        cols: u16,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            check_pty_size(rows, cols)?;
-            let tx = self.live_tx(session).await?;
-            tx.send(SessionMsg::Resize { rows, cols })
-                .await
-                .map_err(|_| Self::not_found(session))
-        })
-    }
-
-    fn session_facts<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<SessionFacts>> {
-        Box::pin(async move {
-            // During teardown an id may briefly exist in both maps; the live
-            // entry is the fresher answer.
-            let live = self.sessions.lock().await.get(session).map(|entry| {
-                let actor_identified = entry.live.lock().map(|live| live.agent).unwrap_or(false);
-                (
-                    entry.meta.worktree.clone(),
-                    entry.meta.program.clone(),
-                    entry.meta.agent_launch || actor_identified,
-                )
-            });
-            let (worktree, program, agent_launch, live) = match live {
-                Some((worktree, program, agent_launch)) => (worktree, program, agent_launch, true),
-                None => {
-                    let tombs = self.tombs.lock().await;
-                    match tombs.get(session, now_ms()) {
-                        Some(tomb) => (
-                            tomb.meta.worktree.clone(),
-                            tomb.meta.program.clone(),
-                            tomb.meta.agent_launch,
-                            false,
-                        ),
-                        None => return Err(Self::not_found(session)),
-                    }
-                }
-            };
-            let is_agent_pane =
-                agent_launch || super::session::is_agent_program(&program, &self.config);
-            Ok(SessionFacts {
-                worktree,
-                is_agent_pane,
-                live,
-            })
-        })
-    }
-
-    fn snapshot<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<EventFrame>> {
-        Box::pin(async move {
-            let tx = match self.lookup(session).await {
-                Lookup::Live(tx) => tx,
-                // The whole point of a tombstone: reading an agent's last words
-                // a moment after it exited is the common case, not an error.
-                Lookup::Dead(t) => return Ok(t.final_screen.clone()),
-                Lookup::Unknown => return Err(Self::not_found(session)),
-            };
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if tx
-                .send(SessionMsg::Snapshot { reply: reply_tx })
-                .await
-                .is_err()
-            {
-                return self
-                    .tombstone(session)
-                    .await
-                    .map(|t| t.final_screen)
-                    .ok_or_else(|| Self::not_found(session));
-            }
-            match reply_rx.await {
-                Ok(frame) => Ok(frame),
-                Err(_) => self
-                    .tombstone(session)
-                    .await
-                    .map(|t| t.final_screen)
-                    .ok_or_else(|| Self::not_found(session)),
-            }
-        })
-    }
-
-    fn kill<'a>(&'a self, session: &'a str) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            match self.lookup(session).await {
-                Lookup::Live(tx) => {
-                    // best-effort: a closed mailbox means the actor is already
-                    // tearing down, which is what Kill asked for.
-                    let _ = tx.send(SessionMsg::Kill).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-                    self.on_session_busy(session).await; // drop any lease with it
-                    // Closing a session closes the sessions it opened (a hosted
-                    // TUI's panes), so they are not left running unowned. A
-                    // parent that merely EXITS does not cascade: its children
-                    // follow the ordinary detach / relay-lease rule, exactly as
-                    // when a TUI quits normally.
-                    let children: Vec<String> = self
-                        .sessions
-                        .lock()
-                        .await
-                        .iter()
-                        .filter(|(_, entry)| entry.meta.parent_session.as_deref() == Some(session))
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    for child in children {
-                        if let Err(error) = self.kill(&child).await {
-                            tracing::warn!(target: "thegn::daemon", parent = %session, %child, %error, "could not close a child session");
-                        }
-                    }
-                    Ok(())
-                }
-                // Killing something already dead is what the caller wanted.
-                Lookup::Dead(_) => Ok(()),
-                Lookup::Unknown => Err(Self::not_found(session)),
-            }
-        })
-    }
-
-    fn record_session<'a>(
-        &'a self,
-        session: &'a str,
-        spec: RecordSpec,
-    ) -> BoxFuture<'a, ControlResult<RecordStatus>> {
-        Box::pin(async move {
-            let tx = match self.lookup(session).await {
-                Lookup::Live(tx) => tx,
-                // A finished session can't record, but its tombstone still knows
-                // where the finalized `.cast` was written.
-                Lookup::Dead(t) => {
-                    return Ok(RecordStatus {
-                        recording: false,
-                        path: t
-                            .recording
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned()),
-                        bytes: 0,
-                        capped: false,
-                        // A tombstone only knows where the file went; the live
-                        // actor already logged/reported any finalize failure.
-                        truncated: None,
-                        dropped_bytes: 0,
-                        stopping: false,
-                    });
-                }
-                Lookup::Unknown => return Err(Self::not_found(session)),
-            };
-            let (reply_tx, reply_rx) = oneshot::channel();
-            tx.send(SessionMsg::Record {
-                spec,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| Self::not_found(session))?;
-            reply_rx.await.map_err(|_| Self::not_found(session))?
-        })
-    }
-
-    fn open_worktree<'a>(
-        &'a self,
-        repo: &'a str,
-        branch: Option<&'a str>,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            if let Some(branch) = branch {
-                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
-                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-                thegn_core::git_operand::branch_name(branch)
-                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-            }
-            // Same channel `thegn open` uses: the v37 intents mailbox, drained
-            // by a running compositor (~1s). Branch selection is a compositor
-            // concern; the intent carries the repo target.
-            let repo = repo.to_string();
-            self.with_db(move |db| {
-                let payload = serde_json::to_string(&thegn_core::models::FocusIntent { repo })?;
-                db.put_intent("focus_workspace", &payload)?;
-                Ok(())
-            })
-            .await
-        })
-    }
-
-    fn open_editor(&self, target: EditorTarget) -> BoxFuture<'_, ControlResult<()>> {
-        Box::pin(async move {
-            // The daemon only relays a validated target to the compositor. In
-            // particular, provider selection and every executable detail stay
-            // out of this mailbox and are resolved from trusted local config
-            // when the compositor claims the intent.
-            let worktree = target.worktree().to_string_lossy().into_owned();
-            let path = target
-                .relative_file()
-                .map(|p| p.to_string_lossy().into_owned());
-            let payload = serde_json::json!({
-                "worktree": worktree,
-                "path": path,
-                "line": target.line(),
-                "col": target.col(),
-                "source": "control_api",
-            });
-            self.with_db(move |db| {
-                db.put_intent("open_editor", &serde_json::to_string(&payload)?)?;
-                Ok(())
-            })
-            .await
-        })
-    }
-
     fn preview_fetch(
         &self,
         request: PreviewFetchRequest,
@@ -4810,276 +4358,6 @@ impl ControlApi for DaemonService {
                     ControlError::Unavailable(message)
                 }
             })
-        })
-    }
-
-    fn wait<'a>(
-        &'a self,
-        session: &'a str,
-        cond: WaitCondition,
-        timeout_ms: Option<i64>,
-    ) -> BoxFuture<'a, ControlResult<WaitOutcome>> {
-        Box::pin(async move {
-            // Subscribe FIRST, always. Everything below re-checks the world
-            // afterwards, so a transition that lands during the check is still
-            // waiting on the feed rather than lost in the gap.
-            let mut rx = self.events.subscribe();
-            let exit_result = self.exit_result_slot(session).await;
-
-            // ONE lookup, and every branch below works off its answer. A second
-            // lookup would race the actor's teardown: a session that buries its
-            // tombstone and leaves the table in between would read as a 404 or a
-            // conflict, though a closed session still answers. The live sender
-            // stays valid for the whole call (a send to a gone actor simply
-            // fails), and the feed was subscribed first, so a later exit is seen.
-            //
-            // A dead session answers every condition at once. No supervisor
-            // should ever block on a corpse, and the exit code is the answer it
-            // actually wanted.
-            let tx = match self.lookup(session).await {
-                Lookup::Live(tx) => tx,
-                Lookup::Unknown => return Err(Self::not_found(session)),
-                Lookup::Dead(t) => {
-                    if let WaitCondition::OutputMatches { regex } = &cond {
-                        // ...except a pattern that genuinely appears in the retained
-                        // tail: it did match, and saying "exited" would be a lie.
-                        let re = thegn_core::output_match::compile_wait_regex(regex)
-                            .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                        if thegn_core::output_match::first_match_line(
-                            &re,
-                            t.history_tail.iter().map(String::as_str),
-                        )
-                        .is_some()
-                        {
-                            return Ok(WaitOutcome {
-                                matched: true,
-                                condition: "output_matches".into(),
-                                exit_code: t.exit_code,
-                            });
-                        }
-                    }
-                    return Ok(Self::exited_outcome(&t));
-                }
-            };
-
-            // The actor inserts its tombstone before broadcasting SessionExit.
-            // If this request subscribed just after that broadcast but looked
-            // up the still-present live entry before teardown removed it, the
-            // feed cannot deliver the frame retroactively. Recheck only the
-            // tombstone (never the session table) to close that handoff.
-            if let Some(t) = self.tombstone(session).await {
-                if let WaitCondition::OutputMatches { regex } = &cond {
-                    let re = thegn_core::output_match::compile_wait_regex(regex)
-                        .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                    if thegn_core::output_match::first_match_line(
-                        &re,
-                        t.history_tail.iter().map(String::as_str),
-                    )
-                    .is_some()
-                    {
-                        return Ok(WaitOutcome {
-                            matched: true,
-                            condition: "output_matches".into(),
-                            exit_code: t.exit_code,
-                        });
-                    }
-                }
-                return Ok(Self::exited_outcome(&t));
-            }
-
-            match cond {
-                // Event-driven, never polled: block on the feed until the
-                // target session exits. The session was live at the lookup and
-                // the feed predates it, so its exit frame is still ahead of us.
-                WaitCondition::Exited => {
-                    drop(tx);
-                    let retained = exit_result.clone();
-                    let feed = async {
-                        loop {
-                            match rx.recv().await {
-                                Ok(frame) => {
-                                    if let EventFrame::SessionExit { session: s, code } = &*frame
-                                        && s == session
-                                    {
-                                        return WaitOutcome {
-                                            matched: true,
-                                            condition: "exited".into(),
-                                            exit_code: *code,
-                                        };
-                                    }
-                                }
-                                // A lagging receiver skipped events, maybe this
-                                // session's exit. A corpse sends nothing more, so
-                                // level-check before going back to `recv`
-                                // (THE-3646).
-                                Err(broadcast::error::RecvError::Lagged(_)) => {
-                                    if let Some(out) =
-                                        retained.as_deref().and_then(Self::retained_exit)
-                                    {
-                                        return out;
-                                    }
-                                    if let Some(out) = self.exit_level_check(session).await {
-                                        return out;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Closed) => {
-                                    return WaitOutcome {
-                                        matched: true,
-                                        condition: "exited".into(),
-                                        exit_code: None,
-                                    };
-                                }
-                            }
-                        }
-                    };
-                    match timeout_ms {
-                        Some(ms) if ms >= 0 => {
-                            let dur = std::time::Duration::from_millis(ms as u64);
-                            Ok(tokio::time::timeout(dur, feed)
-                                .await
-                                .unwrap_or(WaitOutcome {
-                                    matched: false,
-                                    condition: "exited".into(),
-                                    exit_code: None,
-                                }))
-                        }
-                        _ => Ok(feed.await),
-                    }
-                }
-                // The agent-state conditions, off the daemon's per-session
-                // observer of the activity FSM.
-                WaitCondition::Idle | WaitCondition::Blocked | WaitCondition::Done => {
-                    let want = match cond {
-                        WaitCondition::Idle => PaneAgentState::Idle,
-                        WaitCondition::Blocked => PaneAgentState::Blocked,
-                        _ => PaneAgentState::Done,
-                    };
-                    let label = state_label(want);
-
-                    // Level check before blocking: a condition that is ALREADY
-                    // true must resolve now, not wait for a transition that has
-                    // already happened.
-                    if let Some(p) = probe(&tx).await
-                        && satisfied(&p, want)
-                    {
-                        return Ok(WaitOutcome {
-                            matched: true,
-                            condition: label.into(),
-                            exit_code: None,
-                        });
-                    }
-
-                    drop(tx);
-                    let feed = await_state(self, &mut rx, session, want, label, exit_result);
-                    Ok(with_timeout(feed, timeout_ms, label).await)
-                }
-                // Output matching lives in the actor: it owns the ANSI-stripped
-                // scrollback, and the event feed carries no text.
-                WaitCondition::OutputMatches { ref regex } => {
-                    let re = thegn_core::output_match::compile_wait_regex(regex)
-                        // Compiled here, not in the actor: a bad pattern is the
-                        // caller's mistake and deserves a 4xx, not an internal
-                        // error raised from a task nobody is awaiting.
-                        .map_err(|e| ControlError::Conflict(e.to_string()))?;
-                    let (reply_tx, reply_rx) = oneshot::channel();
-                    let sent = tx
-                        .send(SessionMsg::WatchOutput {
-                            re: Box::new(re),
-                            reply: reply_tx,
-                        })
-                        .await;
-                    drop(tx);
-                    if sent.is_err() {
-                        // If the tombstone is not visible yet, wait for the
-                        // actor's exit frame; publication follows the tombstone.
-                        let feed =
-                            self.exited_after_live_feed(&mut rx, session, exit_result.clone());
-                        return Ok(with_timeout(feed, timeout_ms, "output_matches").await);
-                    }
-
-                    // The actor checks the retained scrollback on receipt, so a
-                    // pattern that already scrolled past resolves immediately;
-                    // otherwise this waits for a future line. A closed channel
-                    // means the session ended first.
-                    let feed = async {
-                        match reply_rx.await {
-                            Ok(_) => WaitOutcome {
-                                matched: true,
-                                condition: "output_matches".into(),
-                                exit_code: None,
-                            },
-                            // The session ended before the pattern appeared.
-                            // Its tombstone was buried before the exit became
-                            // observable, so the outcome is knowable here — and
-                            // a supervisor that waited on a line it never got
-                            // still has to tell a clean finish from a crash.
-                            // The actor buries the tombstone before dropping
-                            // the matcher, so read it first; fall back to the
-                            // exit frame only if it is not visible yet.
-                            Err(_) => match self.tombstone(session).await {
-                                Some(t) => Self::exited_outcome(&t),
-                                None => {
-                                    self.exited_after_live_feed(
-                                        &mut rx,
-                                        session,
-                                        exit_result.clone(),
-                                    )
-                                    .await
-                                }
-                            },
-                        }
-                    };
-                    Ok(with_timeout(feed, timeout_ms, "output_matches").await)
-                }
-            }
-        })
-    }
-
-    fn list_worktrees(
-        &self,
-    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::WorktreeInfo>>> {
-        Box::pin(async move {
-            // The DB is the resurrection cache for worktrees (git is the source
-            // of truth for their *state*); listing registrations is a cache read,
-            // off the runtime's worker threads like every other DB call here.
-            let rows = self
-                .with_db(move |db| {
-                    use thegn_core::store::WorkspaceStore;
-                    db.worktrees()
-                })
-                .await?;
-            let worktrees = tokio::task::spawn_blocking(move || {
-                let observations = crate::worktree_snapshot::observe_rows(
-                    &*crate::git_handle::get(),
-                    &rows,
-                    // A control-API listing must not wake a suspended sandbox.
-                    crate::worktree_snapshot::RemoteRead::BridgedOnly,
-                );
-                rows.into_iter()
-                    .map(|r| thegn_svc::control::WorktreeInfo {
-                        id: super::views::worktree_id(&r.worktree),
-                        path: r.worktree.clone(),
-                        branch: observations
-                            .get(&r.worktree)
-                            .map(|observation| observation.display_branch(&r.branch).unwrap_or(""))
-                            .unwrap_or(&r.branch)
-                            .to_string(),
-                        repo_root: r.repo_root,
-                        location: r.location,
-                        created_at: r.created_at,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .map_err(|e| {
-                ControlError::Internal(anyhow::anyhow!("worktree snapshot task join: {e}"))
-            })?;
-            let roster = worktrees
-                .iter()
-                .map(|worktree| (worktree.id.clone(), worktree.path.clone()))
-                .collect::<Vec<_>>();
-            self.views.register_paths(&roster);
-            Ok(worktrees)
         })
     }
 
@@ -5955,89 +5233,6 @@ impl ControlApi for DaemonService {
         })
     }
 
-    fn automations_list(
-        &self,
-    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::AutomationRuleInfo>>> {
-        let cfg = Arc::clone(&self.config);
-        Box::pin(async move {
-            let effective = cfg.effective_automations();
-            let rules = effective
-                .compiled_rules()
-                .map_err(|errors| ControlError::Conflict(errors.join("\n")))?;
-            let profile = cfg.active_profile().is_some();
-            let mut rows = self
-                .with_db(move |db| {
-                    use thegn_core::store::AutomationStore;
-                    Ok(rules
-                        .into_iter()
-                        .map(|rule| thegn_svc::control::AutomationRuleInfo {
-                            recent_outcome: db
-                                .automation_runs(Some(&rule.id), 1)
-                                .ok()
-                                .and_then(|rows| rows.into_iter().next())
-                                .map(|row| row.outcome),
-                            name: rule.id,
-                            enabled: rule.enabled,
-                            trusted_layer: if profile { "global+profile" } else { "global" }.into(),
-                            event: rule.event.as_str().into(),
-                            action: rule.action.cap,
-                            inert_reason: if !effective.enabled {
-                                Some("automations disabled".into())
-                            } else if !rule.enabled {
-                                Some("rule disabled".into())
-                            } else {
-                                None
-                            },
-                        })
-                        .collect::<Vec<_>>())
-                })
-                .await?;
-            rows.extend(super::lead_caps::automations::list_lead_rules(self).await?);
-            // THE-2196: autopilot, visible as a read-only rule per repo.
-            rows.extend(super::lead_caps::automations::list_autopilot_rules(self).await?);
-            Ok(rows)
-        })
-    }
-
-    fn automations_test(
-        &self,
-        request: thegn_svc::control::AutomationTestRequest,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::AutomationTestReply>> {
-        let cfg = Arc::clone(&self.config);
-        Box::pin(async move {
-            let event: thegn_core::automation::AutomationEvent =
-                serde_json::from_value(request.event).map_err(|error| {
-                    ControlError::Conflict(format!("invalid event fixture: {error}"))
-                })?;
-            event.validate_required_facts().map_err(|error| {
-                ControlError::Conflict(format!("invalid event fixture: {error}"))
-            })?;
-            let rules = cfg
-                .effective_automations()
-                .compiled_rules()
-                .map_err(|errors| ControlError::Conflict(errors.join("\n")))?;
-            let rule = match rules.into_iter().find(|rule| rule.id == request.rule) {
-                Some(rule) => rule,
-                None => super::lead_caps::automations::find_rule(self, &request.rule)
-                    .await?
-                    .ok_or_else(|| {
-                        ControlError::NotFound(format!("automation rule {}", request.rule))
-                    })?,
-            };
-            let decisions = thegn_core::automation::evaluate(
-                std::slice::from_ref(&rule),
-                &event,
-                &thegn_core::automation::EvaluationState::new(),
-                request.at.unwrap_or(event.occurred_at),
-            );
-            Ok(thegn_svc::control::AutomationTestReply {
-                rule: rule.id,
-                decisions: serde_json::to_value(decisions).map_err(anyhow::Error::from)?,
-                executed: false,
-            })
-        })
-    }
-
     fn tools_run(&self, request: ToolRunRequest) -> BoxFuture<'_, ControlResult<SessionInfo>> {
         Box::pin(async move {
             let worktree = request
@@ -6132,13 +5327,6 @@ impl ControlApi for DaemonService {
         Box::pin(super::lead_caps::notifications::ack(self, req))
     }
 
-    fn automations_put(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::put(self, req))
-    }
-
     fn workers_call(
         &self,
         verb: thegn_core::control::Verb,
@@ -6146,27 +5334,6 @@ impl ControlApi for DaemonService {
         caller: Option<LeadCaller>,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(self.workers_dispatch(verb, req, caller))
-    }
-
-    fn automations_rm(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::rm(self, req))
-    }
-
-    fn automations_enable(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::enable(self, req))
-    }
-
-    fn automations_runs(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations::runs(self, req))
     }
 
     fn approvals_list(
@@ -6211,32 +5378,11 @@ impl ControlApi for DaemonService {
         Box::pin(super::lead_caps::merge_drain::drain(self, req))
     }
 
-    fn automations_pause(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations_pause::pause(self, req))
-    }
-
-    fn automations_resume(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::automations_pause::resume(self, req))
-    }
-
     fn approvals_redeem(
         &self,
         req: serde_json::Value,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(super::lead_caps::approvals_redeem::redeem(self, req))
-    }
-
-    fn automations_halt(
-        &self,
-        req: serde_json::Value,
-    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
-        Box::pin(super::lead_caps::halt::halt(self, req))
     }
 
     fn mcp_proxy_profile_env(
@@ -6245,59 +5391,6 @@ impl ControlApi for DaemonService {
         caller: thegn_svc::control::ProfileEnvCaller,
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         Box::pin(super::lead_caps::proxy_env::profile_env(self, req, caller))
-    }
-
-    fn issues_update_confined<'a>(
-        &'a self,
-        id: &'a str,
-        patch: &'a thegn_core::issue::IssuePatch,
-        repo: Option<&'a str>,
-        account: Option<&'a str>,
-        caller: LeadCaller,
-    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
-        Box::pin(async move {
-            let body = serde_json::json!({
-                "patch": patch,
-                "repo": repo,
-                "account": account,
-            });
-            super::lead_caps::outward::gate(self, "issues.update", id, body, &caller).await?;
-            self.issues_update(id, patch, repo, account).await
-        })
-    }
-
-    fn issues_create_confined<'a>(
-        &'a self,
-        draft: &'a thegn_core::issue::IssueDraft,
-        repo: Option<&'a str>,
-        account: Option<&'a str>,
-        caller: LeadCaller,
-    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
-        Box::pin(async move {
-            let body = serde_json::json!({ "draft": draft, "repo": repo, "account": account });
-            super::lead_caps::outward::gate(self, "issues.create", "tracker", body, &caller)
-                .await?;
-            self.issues_create(draft, repo, account).await
-        })
-    }
-
-    fn issues_comment_confined<'a>(
-        &'a self,
-        id: &'a str,
-        body: &'a str,
-        repo: Option<&'a str>,
-        account: Option<&'a str>,
-        caller: LeadCaller,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            let canonical = serde_json::json!({
-                "body": body,
-                "repo": repo,
-                "account": account,
-            });
-            super::lead_caps::outward::gate(self, "issues.comment", id, canonical, &caller).await?;
-            self.issues_comment(id, body, repo, account).await
-        })
     }
 
     fn lease_status(&self) -> BoxFuture<'_, ControlResult<Vec<LeaseRow>>> {
@@ -6335,1184 +5428,6 @@ impl ControlApi for DaemonService {
             })
             .await
             .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))
-        })
-    }
-
-    // --- agent orchestration (THE-57) ---------------------------------------
-    // Issue verbs route through `IssueRouter` (the same provider seam the panel
-    // hydrates from), built per-call from `[issues]` config — the reqwest calls
-    // are async and this is already on the daemon runtime. The dispatch verbs
-    // and `worktree_create` are local DB / git, on `spawn_blocking` like the
-    // merge verbs.
-
-    fn issues_list<'a>(
-        &'a self,
-        filter: &'a thegn_core::issue::IssueFilter,
-        repo: Option<&'a str>,
-    ) -> BoxFuture<'a, ControlResult<IssueListing>> {
-        Box::pin(async move {
-            if filter.assignee_me || filter.repo.is_some() {
-                return Err(ControlError::InvalidArgument(
-                    "issues.list does not support assignee_me or the IssueFilter repository field; use the separate repo argument for configuration scope".into(),
-                ));
-            }
-            if filter.cursor.as_deref() == Some("") {
-                return Err(ControlError::InvalidArgument(
-                    "issues.list cursor must not be empty".into(),
-                ));
-            }
-            let issues_cfg = self.issue_config_for_repo(repo).await?;
-            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
-            let has_linear_filter = filter.team.is_some() || !filter.labels.is_empty();
-            let accounts: Vec<_> = router
-                .list_accounts()
-                .into_iter()
-                .filter(|account| !has_linear_filter || account.provider == "linear")
-                .collect();
-            let account_keys: Vec<_> = accounts
-                .iter()
-                .map(|account| (account.provider.clone(), account.account.clone()))
-                .collect();
-            let filters = normalized_issue_list_filters(filter)?;
-            let config_bytes = serde_json::to_vec(&issues_cfg)
-                .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?;
-            use sha2::Digest as _;
-            let config_digest = thegn_core::util::hex_lower(sha2::Sha256::digest(config_bytes));
-            let cursor_state = match filter.cursor.as_deref() {
-                Some(token) => {
-                    let state = issue_list_cursor_decode(token)?;
-                    if !issue_list_cursor_scope_matches(
-                        &state,
-                        repo,
-                        &account_keys,
-                        &filters,
-                        &config_digest,
-                    ) {
-                        return Err(ControlError::InvalidArgument(
-                            "issues.list cursor scope changed".into(),
-                        ));
-                    }
-                    Some(state)
-                }
-                None => None,
-            };
-            if accounts.is_empty() {
-                if cursor_state.is_some() {
-                    return Err(ControlError::InvalidArgument(
-                        "issues.list cursor scope changed".into(),
-                    ));
-                }
-                if has_linear_filter {
-                    return Err(issue_router_control_error(
-                        "list",
-                        "filters",
-                        thegn_svc::issue::IssueError::unsupported(
-                            "no configured Linear account permits the requested team pin",
-                        ),
-                    ));
-                }
-                return Err(ControlError::Unimplemented("no issue tracker configured"));
-            }
-            let mut state = match filter.cursor.as_deref() {
-                Some(_) => cursor_state.ok_or_else(|| {
-                    ControlError::InvalidArgument("issues.list cursor is invalid".into())
-                })?,
-                None => IssueListCursor {
-                    version: 1,
-                    workspace: repo.map(str::to_owned),
-                    accounts: account_keys,
-                    filters,
-                    config_digest,
-                    positions: (0..accounts.len())
-                        .map(|_| IssueListAccountPosition {
-                            provider_cursor: None,
-                            complete: false,
-                            seen_cursors: Vec::new(),
-                            pages_read: 0,
-                        })
-                        .collect(),
-                    incomplete: Vec::new(),
-                    traversal_index: 0,
-                    buffered: Vec::new(),
-                },
-            };
-
-            let limit = if filter.limit == 0 {
-                ISSUE_LIST_DEFAULT_LIMIT
-            } else {
-                filter.limit
-            };
-            let mut issues = take_buffered_issues(&mut state.buffered, limit);
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-            let mut provider_reads = 0usize;
-            let mut unsupported_accounts = 0usize;
-            while issues.len() < limit && provider_reads < 4 {
-                while state.traversal_index < accounts.len()
-                    && state.positions[state.traversal_index].complete
-                {
-                    state.traversal_index += 1;
-                }
-                if state.traversal_index >= accounts.len() {
-                    break;
-                }
-                let index = state.traversal_index;
-                let account = &accounts[index];
-                let position = &mut state.positions[index];
-                let continuation = position.provider_cursor.as_deref();
-                provider_reads += 1;
-                let page_result = tokio::time::timeout_at(
-                    deadline,
-                    router.list_account_page(account, filter, limit.clamp(1, 200), continuation),
-                )
-                .await;
-                match page_result {
-                    Ok(Ok(page)) => {
-                        position.pages_read += 1;
-                        state.buffered.extend(page.issues.into_iter().filter_map(|issue| {
-                            match thegn_svc::issue::validate_issue_identity(&issue) {
-                                Ok(()) => Some(issue),
-                                Err(error) => {
-                                    tracing::warn!(account = %account.display_account, error = %error, "issues.list page identity rejected");
-                                    None
-                                }
-                            }
-                        }));
-                        if let Some(next) = page.next_cursor {
-                            let cursor_fingerprint =
-                                thegn_core::util::hex_lower(sha2::Sha256::digest(next.as_bytes()));
-                            if position.seen_cursors.contains(&cursor_fingerprint)
-                                || position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET
-                            {
-                                state.incomplete.push(IssueListGap {
-                                    account: account.display_account.clone(),
-                                    provider: account.provider.clone(),
-                                    kind: "partial".into(),
-                                    reason: if position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET
-                                    {
-                                        "provider account page budget exhausted".into()
-                                    } else {
-                                        "provider continuation cycled".into()
-                                    },
-                                });
-                                position.complete = true;
-                                position.provider_cursor = None;
-                                state.traversal_index += 1;
-                            } else {
-                                position.seen_cursors.push(cursor_fingerprint);
-                                position.provider_cursor = Some(next);
-                            }
-                        } else {
-                            position.complete = true;
-                            state.traversal_index += 1;
-                        }
-                    }
-                    Ok(Err(thegn_svc::issue::IssueError::PartialList {
-                        issues: rows,
-                        reason,
-                    })) => {
-                        state.buffered.extend(rows.into_iter().filter_map(|issue| {
-                            thegn_svc::issue::validate_issue_identity(&issue)
-                                .ok()
-                                .map(|_| issue)
-                        }));
-                        state.incomplete.push(IssueListGap {
-                            account: account.display_account.clone(),
-                            provider: account.provider.clone(),
-                            kind: "partial".into(),
-                            reason: reason.to_string(),
-                        });
-                        position.complete = true;
-                        position.provider_cursor = None;
-                        state.traversal_index += 1;
-                    }
-                    Ok(Err(error @ thegn_svc::issue::IssueError::Unsupported(_))) => {
-                        unsupported_accounts += 1;
-                        let reason = error.to_string();
-                        state.incomplete.push(IssueListGap {
-                            account: account.display_account.clone(),
-                            provider: account.provider.clone(),
-                            kind: "failed".into(),
-                            reason,
-                        });
-                        position.complete = true;
-                        state.traversal_index += 1;
-                    }
-                    Ok(Err(error)) => {
-                        let reason = error.to_string();
-                        state.incomplete.push(IssueListGap {
-                            account: account.display_account.clone(),
-                            provider: account.provider.clone(),
-                            kind: "failed".into(),
-                            reason,
-                        });
-                        position.complete = true;
-                        state.traversal_index += 1;
-                    }
-                    Err(_) => {
-                        state.incomplete.push(IssueListGap {
-                            account: account.display_account.clone(),
-                            provider: account.provider.clone(),
-                            kind: "failed".into(),
-                            reason: "issues.list request deadline exceeded".into(),
-                        });
-                        position.complete = true;
-                        state.traversal_index += 1;
-                    }
-                }
-                let remaining = limit.saturating_sub(issues.len());
-                issues.extend(take_buffered_issues(&mut state.buffered, remaining));
-            }
-            if has_linear_filter && issues.is_empty() && unsupported_accounts == accounts.len() {
-                return Err(issue_router_control_error(
-                    "list",
-                    "filters",
-                    thegn_svc::issue::IssueError::unsupported(
-                        "no configured Linear account permits the requested team or labels",
-                    ),
-                ));
-            }
-            if state.positions.iter().all(|position| position.complete)
-                && issues.is_empty()
-                && state.incomplete.len() == accounts.len()
-                && state.incomplete.iter().all(|gap| gap.kind == "failed")
-            {
-                return Err(ControlError::Internal(anyhow::anyhow!(
-                    "issues.list: every configured account errored"
-                )));
-            }
-            let cursor = (state.positions.iter().any(|position| !position.complete)
-                || !state.buffered.is_empty())
-            .then(|| issue_list_cursor_encode(&state))
-            .transpose()?;
-            Ok(IssueListing {
-                issues,
-                complete: cursor.is_none() && state.incomplete.is_empty(),
-                cursor,
-                incomplete: state.incomplete,
-            })
-        })
-    }
-
-    fn issues_get<'a>(
-        &'a self,
-        id: &'a str,
-        repo: Option<&'a str>,
-        account: Option<&'a str>,
-    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::IssueDetail>> {
-        Box::pin(async move {
-            let shown_id: String = id.chars().take(256).collect();
-            let issues_cfg = self.issue_config_for_repo(repo).await?;
-            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
-            require_live_plugin_issue(&router, id)?;
-            let result = match account {
-                Some(account) => {
-                    let issue_ref = control_issue_ref(id, account)?;
-                    router.get_issue_ref(&issue_ref).await
-                }
-                None => router.get_issue(id).await,
-            };
-            result.map_err(|e| issue_router_control_error("get", &shown_id, e))
-        })
-    }
-
-    fn issues_update<'a>(
-        &'a self,
-        id: &'a str,
-        patch: &'a thegn_core::issue::IssuePatch,
-        repo: Option<&'a str>,
-        account: Option<&'a str>,
-    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
-        Box::pin(async move {
-            let shown_id: String = id.chars().take(256).collect();
-            let issues_cfg = self.issue_config_for_repo(repo).await?;
-            if plugin_issue_namespace(id).is_some() {
-                return Err(ControlError::FailedPrecondition(
-                    "issues.update is not enabled for plugin providers".into(),
-                ));
-            }
-            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
-            match account {
-                Some(account) => {
-                    let issue_ref = control_issue_ref(id, account)?;
-                    router.update_issue_ref(&issue_ref, patch).await
-                }
-                None => router.update_issue(id, patch).await,
-            }
-            .map_err(|e| issue_router_control_error("update", &shown_id, e))
-        })
-    }
-
-    fn issues_create<'a>(
-        &'a self,
-        draft: &'a thegn_core::issue::IssueDraft,
-        repo: Option<&'a str>,
-        account: Option<&'a str>,
-    ) -> BoxFuture<'a, ControlResult<thegn_core::issue::Issue>> {
-        Box::pin(async move {
-            let issues_cfg = self.issue_config_for_repo(repo).await?;
-            let (router, target) =
-                thegn_svc::issue::IssueRouter::for_create(&issues_cfg, None, "linear", account)
-                    .map_err(|error| issue_router_control_error("create", "tracker", error))?;
-            router
-                .create_issue_on(&target, draft)
-                .await
-                .map_err(|error| issue_router_control_error("create", "tracker", error))
-        })
-    }
-
-    fn issues_comment<'a>(
-        &'a self,
-        id: &'a str,
-        body: &'a str,
-        repo: Option<&'a str>,
-        account: Option<&'a str>,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async move {
-            let shown_id: String = id.chars().take(256).collect();
-            let issues_cfg = self.issue_config_for_repo(repo).await?;
-            if plugin_issue_namespace(id).is_some() {
-                return Err(ControlError::FailedPrecondition(
-                    "issues.comment is not enabled for plugin providers".into(),
-                ));
-            }
-            let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
-            match account {
-                Some(account) => {
-                    let issue_ref = control_issue_ref(id, account)?;
-                    router.add_comment_ref(&issue_ref, body).await
-                }
-                None => router.add_comment(id, body).await,
-            }
-            .map_err(|e| issue_router_control_error("comment", &shown_id, e))
-        })
-    }
-
-    fn dispatches_list(
-        &self,
-        before: Option<i64>,
-        limit: usize,
-    ) -> BoxFuture<'_, ControlResult<DispatchPage>> {
-        Box::pin(async move {
-            if limit == 0 || limit > Db::ROSTER_ACTIVE_LIMIT {
-                return Err(ControlError::InvalidArgument(format!(
-                    "limit must be between 1 and {}",
-                    Db::ROSTER_ACTIVE_LIMIT
-                )));
-            }
-            let cursor_label = before.map_or_else(|| "unknown".to_string(), |id| id.to_string());
-            self.with_db(move |db| {
-                use thegn_core::store::NotificationStore;
-                if let Some(id) = before
-                    && db.get_dispatch(id)?.is_none()
-                {
-                    return Ok(None);
-                }
-                let (dispatches, truncated) = db.dispatch_history_page(before, limit)?;
-                let next_before = if truncated {
-                    dispatches.last().map(|row| row.id)
-                } else {
-                    None
-                };
-                Ok(Some(DispatchPage {
-                    dispatches,
-                    truncated,
-                    next_before,
-                }))
-            })
-            .await?
-            .ok_or_else(|| {
-                ControlError::NotFound(format!("dispatch {cursor_label} (the before cursor)"))
-            })
-        })
-    }
-
-    fn dispatch_put(
-        &self,
-        req: thegn_svc::control::DispatchPutReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_core::issue::AgentDispatch>> {
-        Box::pin(async move {
-            thegn_core::identity::validate_path_identity_name(&req.agent_name, "agent name", false)
-                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-            thegn_core::identity::validate_path_identity_name(
-                req.agent_name.trim(),
-                "agent name",
-                false,
-            )
-            .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-            if let Err(error) =
-                thegn_core::pipeline_report::dispatch_text_field("issue_id", &req.issue_id)
-            {
-                return Err(ControlError::InvalidArgument(error.to_string()));
-            }
-            if let Err(error) = thegn_core::pipeline_report::dispatch_text_field(
-                "worktree_path",
-                &req.worktree_path,
-            ) {
-                return Err(ControlError::InvalidArgument(error.to_string()));
-            }
-            let raw_issue = req.issue_id.clone();
-            let raw_worktree = req.worktree_path.clone();
-            let (issue_id, worktree_path) = match tokio::task::spawn_blocking(move || {
-                crate::cmd::dispatch::dispatch_identity(&raw_issue, &raw_worktree)
-            })
-            .await
-            {
-                Ok(Ok(identity)) => identity,
-                Ok(Err(error)) => {
-                    return Err(map_dispatch_put_error(anyhow::Error::new(
-                        DispatchIdentityRefused(format!("{error:#}")),
-                    )));
-                }
-                Err(join) => {
-                    return Err(ControlError::Internal(anyhow::anyhow!(
-                        "dispatch identity task join: {join}"
-                    )));
-                }
-            };
-            let stage_order = self.config.pipeline.stage_names();
-            let dispatch = self
-                .with_db(move |db| {
-                    use thegn_core::store::NotificationStore;
-                    if let Some(parent_id) = req.parent_id
-                        && let Some(parent) = db.get_dispatch(parent_id)?
-                        && let Err(conflict) = thegn_core::db::check_parent_stage(
-                            &stage_order,
-                            parent.stage.as_deref(),
-                            req.stage.as_deref(),
-                        )
-                    {
-                        return Err(anyhow::Error::new(thegn_core::db::ParentDispatchConflict {
-                            parent_id,
-                            reason: conflict.reason,
-                        }));
-                    }
-                    let id = db.put_dispatch_with_parent_check_led(
-                        thegn_core::issue::NewDispatch {
-                            issue_id: &issue_id,
-                            worktree_path: &worktree_path,
-                            agent_name: &req.agent_name,
-                            stage: req.stage.as_deref(),
-                            parent_id: req.parent_id,
-                            session_id: req.session_id.as_deref(),
-                            artifact_path: req.artifact_path.as_deref(),
-                            chunk_path: None,
-                        },
-                        req.lead
-                            .as_ref()
-                            .map_or(thegn_core::db::LeadProof::Unbound, |lead| lead.proof()),
-                    )?;
-                    db.get_dispatch(id)?
-                        .ok_or_else(|| anyhow::anyhow!("dispatch {id} vanished after insert"))
-                })
-                .await
-                .map_err(|error| match error {
-                    ControlError::Internal(error) => map_dispatch_put_error(error),
-                    other => other,
-                })?;
-            super::lead_caps::feed::dispatch_status(&self.events, dispatch.id);
-            self.views.poke(&thegn_core::view::TopicId::Pipeline);
-            Ok(dispatch)
-        })
-    }
-
-    fn dispatch_set_status(
-        &self,
-        id: i64,
-        status: thegn_core::issue::AgentDispatchStatus,
-    ) -> BoxFuture<'_, ControlResult<()>> {
-        Box::pin(async move {
-            self.with_db(move |db| {
-                dispatch_set_status_with_proof(db, id, status, thegn_core::db::LeadProof::Unbound)
-            })
-            .await
-            .map_err(|error| match error {
-                ControlError::Internal(error) => map_dispatch_status_error(error),
-                other => other,
-            })?;
-            super::lead_caps::feed::dispatch_status(&self.events, id);
-            self.views.poke(&thegn_core::view::TopicId::Pipeline);
-            if status == thegn_core::issue::AgentDispatchStatus::Done {
-                super::stage_executor::kick_row(id);
-            }
-            Ok(())
-        })
-    }
-
-    fn dispatch_put_confined(
-        &self,
-        req: thegn_svc::control::DispatchPutReq,
-        _caller: LeadCaller,
-    ) -> BoxFuture<'_, ControlResult<thegn_core::issue::AgentDispatch>> {
-        Box::pin(async move {
-            // b155 (6f): while paused the Lead can read but not spawn.
-            self.refuse_while_paused().await?;
-            self.dispatch_put(req).await
-        })
-    }
-
-    fn dispatch_set_status_led(
-        &self,
-        id: i64,
-        status: thegn_core::issue::AgentDispatchStatus,
-        lead: thegn_svc::control::DispatchLeadReq,
-    ) -> BoxFuture<'_, ControlResult<()>> {
-        Box::pin(async move {
-            self.with_db(move |db| dispatch_set_status_with_proof(db, id, status, lead.proof()))
-                .await
-                .map_err(|error| match error {
-                    ControlError::Internal(error) => map_dispatch_status_error(error),
-                    other => other,
-                })?;
-            super::lead_caps::feed::dispatch_status(&self.events, id);
-            self.views.poke(&thegn_core::view::TopicId::Pipeline);
-            if status == thegn_core::issue::AgentDispatchStatus::Done {
-                super::stage_executor::kick_row(id);
-            }
-            Ok(())
-        })
-    }
-
-    fn dispatch_report(
-        &self,
-        id: i64,
-        req: thegn_svc::control::DispatchWorkerWriteReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::DispatchReportReply>> {
-        let secret = match thegn_core::parse_capability_token(&req.token) {
-            Ok(secret) => secret,
-            Err(refusal) => {
-                tracing::warn!(target: "thegn::dispatch", dispatch_id = id, refusal = refusal.kind(), "worker dispatch capability refused");
-                return Box::pin(async move {
-                    Err(ControlError::FailedPrecondition(format!(
-                        "dispatch capability refused: {}",
-                        refusal.kind()
-                    )))
-                });
-            }
-        };
-        if let Err(error) = thegn_core::pipeline_report::report_text(&req.text) {
-            return Box::pin(async move { Err(ControlError::InvalidArgument(error.to_string())) });
-        }
-        Box::pin(async move {
-            let outcome = self
-                .with_db(move |db| worker_report_in_db(db, id, &secret, &req.text, &mut || {}))
-                .await?;
-            if outcome.is_ok() {
-                super::stage_executor::kick_row(id);
-            }
-            outcome.map_err(|refusal| {
-                tracing::warn!(target: "thegn::dispatch", dispatch_id = id, refusal = refusal.kind(), "worker dispatch capability refused");
-                if refusal == thegn_core::CapabilityRefusal::RowMissing {
-                    ControlError::NotFound(format!("dispatch {id} does not exist"))
-                } else {
-                    ControlError::FailedPrecondition(format!("dispatch capability refused: {}", refusal.kind()))
-                }
-            })
-        })
-    }
-
-    fn dispatch_note(
-        &self,
-        id: i64,
-        req: thegn_svc::control::DispatchWorkerWriteReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::DispatchNoteReply>> {
-        let secret = match thegn_core::parse_capability_token(&req.token) {
-            Ok(secret) => secret,
-            Err(refusal) => {
-                tracing::warn!(target: "thegn::dispatch", dispatch_id = id, refusal = refusal.kind(), "worker dispatch capability refused");
-                return Box::pin(async move {
-                    Err(ControlError::FailedPrecondition(format!(
-                        "dispatch capability refused: {}",
-                        refusal.kind()
-                    )))
-                });
-            }
-        };
-        if let Err(error) = thegn_core::pipeline_report::note_text(&req.text) {
-            return Box::pin(async move { Err(ControlError::InvalidArgument(error.to_string())) });
-        }
-        Box::pin(async move {
-            let outcome = self
-                .with_db(move |db| {
-                    let verified = db.verify_dispatch_capability(
-                        &secret,
-                        id,
-                        thegn_core::CapabilityVerb::Note,
-                        thegn_core::util::now_ms(),
-                    )?;
-                    match verified {
-                        Err(refusal) => Ok(Err(refusal)),
-                        Ok(_grant) => match db.append_dispatch_note_record(id, &req.text) {
-                            Ok(note) => Ok(Ok(Ok(thegn_svc::control::DispatchNoteReply {
-                                id,
-                                note_id: note.id,
-                                created_at_ms: note.created_at_ms,
-                            }))),
-                            Err(error)
-                                if error
-                                    .downcast_ref::<thegn_core::db::DispatchNoteQuotaExceeded>()
-                                    .is_some() =>
-                            {
-                                Ok(Ok(Err(error.to_string())))
-                            }
-                            Err(error) => Err(error),
-                        },
-                    }
-                })
-                .await?;
-            outcome.map_err(|refusal| {
-                tracing::warn!(target: "thegn::dispatch", dispatch_id = id, refusal = refusal.kind(), "worker dispatch capability refused");
-                if refusal == thegn_core::CapabilityRefusal::RowMissing {
-                    ControlError::NotFound(format!("dispatch {id} does not exist"))
-                } else {
-                    ControlError::FailedPrecondition(format!("dispatch capability refused: {}", refusal.kind()))
-                }
-            })?
-            .map_err(ControlError::ResourceExhausted)
-        })
-    }
-
-    fn worktree_create(
-        &self,
-        req: thegn_svc::control::WorktreeCreateReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
-        let cfg = self.config.clone();
-        Box::pin(async move {
-            if let Some(branch) = req.branch.as_deref() {
-                thegn_core::identity::validate_path_identity_name(branch, "branch name", true)
-                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-                thegn_core::git_operand::branch_name(branch)
-                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-            }
-            if let Some(env_name) = req.env_name.as_deref() {
-                thegn_core::identity::validate_path_identity_name(
-                    env_name,
-                    "execution env name",
-                    false,
-                )
-                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-            }
-            if let Some(env_name) = req.env_name.as_deref()
-                && !cfg.env.contains_key(env_name)
-            {
-                return Err(ControlError::InvalidArgument(format!(
-                    "unknown execution env `{env_name}`"
-                )));
-            }
-            // Resolve the branch to link/create up front: an issue id needs the
-            // provider's `branch_hint`, which is an async router read, so it
-            // cannot happen inside `spawn_blocking`.
-            let issue = req.issue.clone().filter(|s| !s.is_empty());
-            let seed = match (&req.branch, &issue) {
-                (Some(b), _) => b.to_string(),
-                (_, Some(id)) => {
-                    // Repo-resolved issues, so the repo overlay's restrictions
-                    // and pins (account filter, team id) apply. The overlay can
-                    // only narrow, never add accounts. (Git + file reads, so
-                    // off the async runtime thread.)
-                    let (cfg2, hint) = (cfg.clone(), req.repo.clone());
-                    let issues_cfg = tokio::task::spawn_blocking(move || {
-                        let root = hint
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .and_then(|p| thegn_core::repo::main_worktree(std::path::Path::new(p)))
-                            .or_else(|| {
-                                std::env::current_dir()
-                                    .ok()
-                                    .and_then(|c| thegn_core::repo::main_worktree(&c))
-                            });
-                        cfg2.repo_issues(root.as_deref())
-                    })
-                    .await
-                    .map_err(|e| {
-                        ControlError::Internal(anyhow::anyhow!("worktrees.create: {e}"))
-                    })?;
-                    let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
-                    require_live_plugin_issue(&router, id)?;
-                    let detail = router.get_issue(id).await.map_err(|e| match e {
-                        thegn_svc::issue::IssueError::NotConfigured => unavailable_plugin_issue(id),
-                        error => ControlError::Internal(anyhow::anyhow!(
-                            "worktrees.create {id}: {error}"
-                        )),
-                    })?;
-                    thegn_core::issue::issue_branch_seed(
-                        detail.issue.branch_hint.as_deref(),
-                        &detail.issue.number,
-                    )
-                    .map_err(|error| ControlError::InvalidArgument(error.to_string()))?
-                }
-                _ => {
-                    return Err(ControlError::Conflict(
-                        "worktrees.create needs a branch or an issue id".into(),
-                    ));
-                }
-            };
-            thegn_core::git_operand::branch_name(&seed)
-                .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
-            let repo_hint = req.repo.clone();
-            // The caller's `base`, else its template's: an unknown template is
-            // refused before anything runs, and the ref is verified against the
-            // repository inside the plan phase below.
-            let explicit_base = super::native_rows::requested_base(
-                &cfg,
-                req.base.as_deref(),
-                req.template.as_deref(),
-            )?;
-            let join = |e: tokio::task::JoinError| {
-                ControlError::Internal(anyhow::anyhow!("worktrees.create: task join: {e}"))
-            };
-
-            // Phase 1 (no DB lock): repo, base, branch and path through git, and
-            // reserve the branch so a concurrent create of the same name picks a
-            // different one instead of racing `git worktree add`.
-            let (cfg1, seed1) = (cfg.clone(), seed.clone());
-            let plan = tokio::task::spawn_blocking(move || {
-                use thegn_core::{repo, worktree as wt};
-                let root = repo_hint
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|p| repo::main_worktree(std::path::Path::new(p)))
-                    .or_else(|| {
-                        std::env::current_dir()
-                            .ok()
-                            .and_then(|c| repo::main_worktree(&c))
-                    })
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("worktrees.create: no git repo (pass `repo`)")
-                    })?;
-                let base = match &explicit_base {
-                    Some(base) => super::native_rows::verified_base(&root, base)?,
-                    None => wt::resolve_base(&root, &cfg1),
-                };
-                let taken =
-                    taken_or_refuse(&root).map_err(|e| anyhow::anyhow!("worktrees.create: {e}"))?;
-                let (branch, reservation) = CreateReservation::claim(&root, &seed1, &taken);
-                // THE-516: fallible identities, never a basename/slug alias.
-                let path = wt::allocate_worktree_path(&root, &branch, &cfg1)
-                    .map_err(|e| anyhow::anyhow!("worktrees.create: {e}"))?;
-                Ok::<_, anyhow::Error>((root, base, branch, path, reservation))
-            })
-            .await
-            .map_err(join)?
-            .map_err(super::native_rows::map_create_plan_error)?;
-            let (root, base, branch, path, _reservation) = plan;
-
-            // Phase 2 (short DB lock): the workspace slug and the trust approvals
-            // the hooks resolve against.
-            let root2 = root.clone();
-            let (slug, approvals) = self
-                .with_db(move |db| {
-                    let slug =
-                        thegn_core::repo::repo_slug_with_checked(db, &root2).map_err(|e| {
-                            anyhow::anyhow!("worktrees.create: workspace identity unavailable: {e}")
-                        })?;
-                    let approvals = crate::worktree_lifecycle::approvals_from_db(&root2, Some(db));
-                    Ok((slug, approvals))
-                })
-                .await?;
-
-            // Phases 3 and 4 are ONE `spawn_blocking` unit, so they complete even
-            // if the caller drops this request (Ctrl-C, client timeout) halfway
-            // through a long hook: a worktree that was added is always
-            // registered, never orphaned. The reservation lives inside it too.
-            //
-            // Phase 3 (no DB lock): PreCreate hooks, `git worktree add`, submodule
-            // init and a blocking (`wait`) PostCreate hook. Nothing is registered
-            // yet, so a failure rolls the worktree back and leaves no DB row to
-            // undo. Blocking hooks therefore run BEFORE registration; background
-            // PostCreate hooks are started only after it.
-            //
-            // Phase 4 (short DB lock): the registry writes only, filed last so a
-            // rolled-back create never leaves a worktree, folder or workspace row
-            // behind (THE-723).
-            let (cfg3, root3, path3, branch3) =
-                (cfg.clone(), root.clone(), path.clone(), branch.clone());
-            let db = self.db.clone();
-            let wt_str = path.to_string_lossy().into_owned();
-            let root_s = root.to_string_lossy().into_owned();
-            let (wt_w, root_w) = (wt_str.clone(), root_s.clone());
-            tokio::task::spawn_blocking(move || {
-                use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
-                use thegn_core::worktree as wt;
-                let _reservation = _reservation;
-                let (cfg, root, path, branch) = (&cfg3, &root3, &path3, &branch3);
-                let pre = crate::worktree_lifecycle::run_event_with_approvals(
-                    cfg,
-                    root,
-                    path,
-                    branch,
-                    &slug,
-                    thegn_core::hooks::HookEvent::PreCreate,
-                    thegn_core::hooks::HookExecutionMode::User,
-                    approvals,
-                );
-                if pre.blocked() {
-                    anyhow::bail!("worktrees.create: {}", pre.message());
-                }
-                wt::add_checked_with_state(root, branch, &base, path, cfg).map_err(|e| {
-                    anyhow::anyhow!(crate::worktree_lifecycle::create_failure_after_add(
-                        e.message.clone(),
-                        cfg,
-                        root,
-                        path,
-                        branch,
-                        &e,
-                    ))
-                })?;
-                if let Err(e) = crate::git_worktree::initialize(cfg, root, path, None) {
-                    tracing::warn!(target: "thegn::worktree_create", error = %e, "submodule initialization failed");
-                }
-                // Re-read the trust approvals after the slow add: one revoked in the
-                // meantime must not still run PostCreate. Deny-all on any failure.
-                let approvals = match db.lock() {
-                    Ok(db) => crate::worktree_lifecycle::approvals_from_db(root, Some(&db)),
-                    Err(_) => thegn_core::config_resolve::Approvals::deny_all(),
-                };
-                let background_post_create =
-                    match crate::worktree_lifecycle::post_create_blocking_phase(
-                        cfg, root, path, branch, &slug, approvals,
-                    ) {
-                        Ok(ran) => !ran,
-                        Err(report) => {
-                            let message = crate::worktree_lifecycle::create_failure_with_rollback(
-                                format!("post_create: {}", report.message()),
-                                cfg,
-                                root,
-                                path,
-                                branch,
-                            );
-                            anyhow::bail!("worktrees.create: {message}");
-                        }
-                    };
-                // The registration itself is NOT best-effort: a created worktree
-                // is always registered, so a failed `put_worktree` rolls the
-                // worktree back (after the DB lock is released: the rollback runs
-                // git) and reports the path, instead of handing the caller an
-                // error for a worktree that exists on disk but not in the registry.
-                let registered = {
-                    let db = db.lock().expect("daemon db lock");
-                    let tab = thegn_core::repo::branch_tab(&slug, branch);
-                    db.put_worktree(&tab, &root_w, &wt_w, branch, None, None)
-                        .map(|_| {
-                            if let Some(id) = &issue {
-                                let _ = db.link_issue(&wt_w, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                            }
-                            if let Some(warning) = crate::cmd::wt::file_configured_default(
-                                &db,
-                                cfg.default_folder.as_deref(),
-                                &root_w,
-                                &wt_w,
-                            ) {
-                                tracing::warn!(target: "thegn::worktree_create", "{warning}");
-                            }
-                        })
-                };
-                if registered.is_err() {
-                    let rollback_failed = crate::worktree_lifecycle::rollback_remove(
-                        cfg, root, path, branch,
-                    )
-                    .is_err();
-                    return Err(anyhow::Error::new(WorktreeCreateRegistrationFailure {
-                        path: wt_w,
-                        rollback_failed,
-                    }));
-                }
-                if background_post_create
-                    && let Err(e) = crate::worktree_lifecycle::spawn_event(
-                        (**cfg).clone(),
-                        root.clone(),
-                        path.clone(),
-                        branch.clone(),
-                        slug,
-                        thegn_core::hooks::HookEvent::PostCreate,
-                        thegn_core::hooks::HookExecutionMode::User,
-                        None,
-                    )
-                {
-                    tracing::warn!(target: "thegn::worktree_create", error = %e, "post_create hook not scheduled");
-                }
-                Ok(())
-            })
-            .await
-            .map_err(join)?
-            .map_err(worktree_create_control_error)?;
-            if let Some(env_name) = req.env_name.as_deref() {
-                let path = wt_str.clone();
-                let env_name = env_name.to_string();
-                self.with_db(move |db| {
-                    use thegn_core::store::WorkspaceStore;
-                    db.set_worktree_env(&path, &env_name)?;
-                    Ok(())
-                })
-                .await?;
-            }
-            // A new worktree changes what `worktrees` lists and which panel
-            // ids exist, whether or not anyone follows `worktrees`.
-            self.views.roster_changed();
-            Ok(thegn_svc::control::WorktreeInfo {
-                id: super::views::worktree_id(&wt_str),
-                path: wt_str,
-                branch,
-                repo_root: root_s,
-                location: String::new(),
-                created_at: now_ms() / 1000,
-            })
-        })
-    }
-
-    fn folder_assign(
-        &self,
-        req: thegn_svc::control::FolderAssignReq,
-    ) -> BoxFuture<'_, ControlResult<()>> {
-        Box::pin(async move {
-            use crate::cmd::wt::{self, FolderAssignError};
-            use thegn_svc::control::FolderAction;
-
-            if req.worktree.trim().is_empty() {
-                return Err(ControlError::InvalidArgument(
-                    "folders.assign requires a worktree path".into(),
-                ));
-            }
-            if !std::path::Path::new(&req.worktree).is_absolute() {
-                return Err(ControlError::InvalidArgument(
-                    "folders.assign worktree path must be absolute".into(),
-                ));
-            }
-            // Cheap, DB-free validation first, so a bad request never pays for
-            // (or is slowed by) the git resolution below.
-            let action = FolderAction::of(&req)?;
-            let folder = match action {
-                FolderAction::Assign(name) => {
-                    Some(wt::validate_folder_name(name).map_err(map_folder_assign_error)?)
-                }
-                FolderAction::Clear => None,
-            };
-            // Resolve the worktree through git on its own blocking task — the
-            // daemon DB mutex must never be held across a git subprocess.
-            enum Resolved {
-                Assign(wt::FolderTarget, String),
-                Clear(std::path::PathBuf),
-            }
-            let worktree = req.worktree.clone();
-            let resolved = tokio::task::spawn_blocking(move || {
-                let path = std::path::Path::new(&worktree);
-                match folder {
-                    Some(name) => {
-                        wt::resolve_folder_target(path).map(|target| Resolved::Assign(target, name))
-                    }
-                    None => wt::resolve_worktree_root(path).map(Resolved::Clear),
-                }
-            })
-            .await
-            .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
-            .map_err(map_folder_assign_error)?;
-            self.with_db(move |db| match resolved {
-                Resolved::Assign(target, name) => {
-                    wt::file_folder_target(db, &target, &name).map(drop)
-                }
-                Resolved::Clear(root) => {
-                    let worktree = root.to_string_lossy().into_owned();
-                    if wt::clear_folder_if_registered(db, &worktree)? {
-                        Ok(())
-                    } else {
-                        Err(anyhow::Error::new(FolderAssignError::NotFound(format!(
-                            "worktree is not registered: {worktree}"
-                        ))))
-                    }
-                }
-            })
-            .await
-            .map_err(|error| match error {
-                ControlError::Internal(e) => map_folder_assign_error(e),
-                other => other,
-            })
-        })
-    }
-
-    fn worktree_sandbox_profile(
-        &self,
-        query: thegn_svc::control::SandboxProfileQuery,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SandboxProfileReply>> {
-        Box::pin(async move {
-            if !std::path::Path::new(&query.worktree).is_absolute() {
-                return Err(ControlError::InvalidArgument(
-                    "worktrees.sandbox_profile worktree path must be absolute".into(),
-                ));
-            }
-            self.with_db(move |db| {
-                use thegn_core::store::WorkspaceStore;
-                // Fail closed: an unregistered path must not read as "inherits".
-                if db
-                    .repo_root_for(&query.worktree)?
-                    .is_none_or(|root| root.is_empty())
-                {
-                    return Ok(Err(ControlError::NotFound(format!(
-                        "{} is not a registered worktree",
-                        query.worktree
-                    ))));
-                }
-                let profile = db.worktree_sandbox_profile(&query.worktree)?;
-                Ok(Ok(thegn_svc::control::SandboxProfileReply {
-                    worktree: query.worktree,
-                    profile: profile.map(|p| p.as_str().to_string()),
-                }))
-            })
-            .await?
-        })
-    }
-
-    fn set_worktree_sandbox_profile(
-        &self,
-        req: thegn_svc::control::SandboxProfileSetReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SandboxProfileReply>> {
-        Box::pin(async move {
-            if !std::path::Path::new(&req.worktree).is_absolute() {
-                return Err(ControlError::InvalidArgument(
-                    "worktrees.sandbox_profile_set worktree path must be absolute".into(),
-                ));
-            }
-            // Validate the requested pin before touching the DB.
-            let pin = match req.action()? {
-                Some(value) => Some(
-                    thegn_core::sandbox_pin::parse_pin(value)
-                        .map_err(|e| ControlError::InvalidArgument(e.to_string()))?,
-                ),
-                None => None,
-            };
-            self.with_db(move |db| {
-                use thegn_core::store::WorkspaceStore;
-                // The store setter upserts, so an unregistered path would
-                // gain a stray worktree row: require registration first,
-                // exactly like `thegn sandbox profile set`.
-                if db
-                    .repo_root_for(&req.worktree)?
-                    .is_none_or(|root| root.is_empty())
-                {
-                    return Ok(Err(ControlError::NotFound(format!(
-                        "{} is not a registered worktree",
-                        req.worktree
-                    ))));
-                }
-                db.set_worktree_sandbox_profile(&req.worktree, pin)?;
-                let profile = db.worktree_sandbox_profile(&req.worktree)?;
-                Ok(Ok(thegn_svc::control::SandboxProfileReply {
-                    worktree: req.worktree,
-                    profile: profile.map(|p| p.as_str().to_string()),
-                }))
-            })
-            .await?
-        })
-    }
-
-    fn zone_list(
-        &self,
-        req: thegn_svc::control::ZoneListReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneListReply>> {
-        Box::pin(async move {
-            let repo = match req.repo {
-                Some(repo) => {
-                    let path = std::path::PathBuf::from(&repo);
-                    if !path.is_absolute() {
-                        return Err(ControlError::InvalidArgument(
-                            "zones.list repo path must be absolute".into(),
-                        ));
-                    }
-                    Some(
-                        tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&path))
-                            .await
-                            .map_err(|error| {
-                                ControlError::Internal(anyhow::anyhow!("zones.list: {error}"))
-                            })?
-                            .ok_or_else(|| {
-                                ControlError::NotFound("repo is not a git repository".into())
-                            })?
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                }
-                None => None,
-            };
-            self.with_db(move |db| {
-                use thegn_core::store::ZoneStore;
-                let zones = db.list_zones()?.into_iter().map(|row| row.name).collect();
-                let current = repo
-                    .as_deref()
-                    .map(|repo| {
-                        db.zone_of_workspace(repo)
-                            .map(|row| row.map(|row| row.name))
-                    })
-                    .transpose()?
-                    .flatten();
-                Ok(thegn_svc::control::ZoneListReply { zones, current })
-            })
-            .await
-        })
-    }
-
-    fn zone_assign(
-        &self,
-        req: thegn_svc::control::ZoneAssignReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ZoneAssignReply>> {
-        Box::pin(async move {
-            let zone = req.action()?.map(str::to_owned);
-            let path = std::path::PathBuf::from(&req.repo);
-            if !path.is_absolute() {
-                return Err(ControlError::InvalidArgument(
-                    "zones.assign repo path must be absolute".into(),
-                ));
-            }
-            let repo = tokio::task::spawn_blocking(move || thegn_core::repo::main_worktree(&path))
-                .await
-                .map_err(|error| ControlError::Internal(anyhow::anyhow!("zones.assign: {error}")))?
-                .ok_or_else(|| ControlError::NotFound("repo is not a git repository".into()))?
-                .to_string_lossy()
-                .into_owned();
-            let label = std::path::Path::new(&repo)
-                .file_name()
-                .map(|part| part.to_string_lossy().into_owned())
-                .unwrap_or_else(|| repo.clone());
-            let reply_repo = repo.clone();
-            let zone_for_write = zone.clone();
-            self.with_db(move |db| {
-                use thegn_core::store::{WorkspaceStore, ZoneStore};
-                db.transaction_immediate(|db| {
-                    let current = db.zone_of_workspace(&repo)?.map(|row| row.name);
-                    let plan =
-                        crate::zone_ui::assign_plan(current.as_deref(), zone_for_write.as_deref());
-                    if plan == crate::zone_ui::AssignPlan::MayWiden && !req.confirm_widen {
-                        anyhow::bail!("zone change may widen policy; confirm_widen must be true");
-                    }
-                    let zone_id = match zone_for_write.as_deref() {
-                        Some(zone) => Some(
-                            db.list_zones()?
-                                .into_iter()
-                                .find(|row| row.name == zone)
-                                .map(|row| row.zone_id)
-                                .ok_or_else(|| anyhow::anyhow!("zone {zone} no longer exists"))?,
-                        ),
-                        None => None,
-                    };
-                    if zone_id.is_some()
-                        && !db.workspaces()?.iter().any(|row| row.repo_path == repo)
-                    {
-                        db.put_workspace(&repo, &label, "repo")?;
-                    }
-                    db.assign_workspace_zone(&repo, zone_id)
-                })
-            })
-            .await
-            .map_err(|error| match error {
-                ControlError::Internal(inner) if inner.to_string().contains("confirm_widen") => {
-                    ControlError::FailedPrecondition(inner.to_string())
-                }
-                ControlError::Internal(inner) if inner.to_string().contains("no longer exists") => {
-                    ControlError::NotFound(inner.to_string())
-                }
-                other => other,
-            })?;
-            Ok(thegn_svc::control::ZoneAssignReply {
-                repo: reply_repo,
-                zone,
-            })
         })
     }
 
@@ -7592,20 +5507,6 @@ impl ControlApi for DaemonService {
         req: thegn_svc::control::WorkspaceRemoveReq,
     ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorkspaceRemoveReply>> {
         Box::pin(self.native_workspace_remove(req))
-    }
-
-    fn worktree_remove(
-        &self,
-        req: thegn_svc::control::WorktreeRemoveReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeRemoveReply>> {
-        Box::pin(self.native_worktree_remove(req))
-    }
-
-    fn worktree_rename(
-        &self,
-        req: thegn_svc::control::WorktreeRenameReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
-        Box::pin(self.native_worktree_rename(req))
     }
 
     fn sidebar_reorder(
