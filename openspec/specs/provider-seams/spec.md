@@ -186,7 +186,7 @@ The probe registry's output SHALL satisfy machine-checked shape invariants (`the
 
 ### Requirement: Initial provider create and seed are replayable
 
-Before creating a provider sandbox for initial provisioning, the host SHALL persist a versioned intent keyed by the resolved sandbox identity and tied to the provider kind and value-free custody account. A pre-existing listed sandbox SHALL remain ordinary reuse and SHALL NOT be claimed by a new attempt. After create is confirmed, the host SHALL persist the exact provider object identity before seeding. Replay SHALL reject an attempt whose worktree, environment, provider kind, account, or stored key differs from the request. An ambiguous create MAY be adopted only when the provider's custody evidence proves that the listed object belongs to the interrupted create; otherwise replay SHALL fail closed without seeding or destroying it. A created checkpoint SHALL be matched against the provider listing before seed replay. This initial attempt record SHALL remain separate from the deferred setup journal.
+Before creating a provider sandbox for initial provisioning, the host SHALL persist a versioned intent keyed by the resolved sandbox identity and tied to the provider kind and value-free custody account. A pre-existing listed sandbox SHALL remain ordinary reuse and SHALL NOT be claimed by a new attempt. After create is confirmed, the host SHALL persist the exact provider object identity before seeding. Replay SHALL reject an attempt whose worktree, environment, provider kind, account, or stored key differs from the request. An ambiguous create MAY be adopted only when the provider's custody evidence proves that the listed object belongs to the interrupted create; otherwise replay SHALL fail closed without seeding or destroying it. A created checkpoint SHALL be matched against the provider listing before seed replay. This initial attempt record SHALL remain separate from the deferred setup journal. The host SHALL clear the attempt after a rollback, worktree teardown or `env down` destroys the sandbox and a complete provider inventory no longer lists it, and SHALL keep the attempt when the destroy is not confirmed. A replay refused because the listing does not match the attempt SHALL name the command that clears it.
 
 #### Scenario: Create completed before the host checkpoint
 
@@ -200,6 +200,12 @@ Before creating a provider sandbox for initial provisioning, the host SHALL pers
 - **THEN** replay verifies that the same provider object is still listed and reruns the idempotent seed against it
 - **AND** an interrupted checkout is completed instead of being accepted by a repository-exists guard
 - **AND** repeated replay does not create another sandbox
+
+#### Scenario: Failed first provision is rolled back
+
+- **WHEN** a provisioning step fails after create and the rollback destroy is confirmed
+- **THEN** the initial attempt is cleared and the next run creates a new sandbox
+- **AND** an unconfirmed destroy keeps the attempt
 
 ### Requirement: Authenticated tracker operations share bounded HTTP resources
 

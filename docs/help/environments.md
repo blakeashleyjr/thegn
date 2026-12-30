@@ -916,6 +916,10 @@ On Vercel the agent install and snapshot also run after the prompt now.
   `thegn::startup` tracing target.
 - A background phase that was interrupted or failed resumes on the next open and
   shows in `thegn env show`. A failure also raises a notice.
+- A first provision that fails destroys the sandbox it created, and the next open
+  creates a new one. If that destroy could not be confirmed, a later open may
+  refuse with `initial provider object is unverified`; run
+  `thegn env down --worktree <wt>` to clear the attempt, then retry.
 - `thegn env down` cancels it when destruction starts, and deleting the worktree
   cancels it. If `env down` fails during provider preflight, the deferred setup
   journal remains unchanged so the setup can still resume.

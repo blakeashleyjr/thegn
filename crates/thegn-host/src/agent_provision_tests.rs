@@ -186,6 +186,76 @@ fn provision_failure_rollback_destroys_the_new_sandbox_once() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// A provider whose listing is shared between provisioning runs.
+struct ListedSandboxes(Arc<Mutex<Vec<String>>>);
+
+impl crate::agent_teardown::SandboxOps for ListedSandboxes {
+    fn destroy(&mut self, name: &str) -> Result<(), String> {
+        self.0.lock().unwrap().retain(|listed| listed != name);
+        Ok(())
+    }
+
+    fn inventory(&mut self) -> anyhow::Result<thegn_svc::provider::InventoryReport> {
+        Ok(thegn_svc::provider::InventoryReport::from_ids(
+            self.0.lock().unwrap().clone(),
+        ))
+    }
+}
+
+#[test]
+fn rolled_back_workspace_failure_lets_a_second_run_create_a_new_sandbox() {
+    use thegn_core::provision_journal::{
+        self as journal, InitialAttempt, InitialPhase, InitialReplayAction,
+    };
+
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let listed = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    for run in 1..=2 {
+        let mut attempt = journal::read_initial_result("tg-a")
+            .unwrap()
+            .unwrap_or_else(|| {
+                InitialAttempt::create_intent("/wt/a", "dev", "tg-a", "sprites", "acct")
+            });
+        let on_provider = listed.lock().unwrap().first().cloned();
+        assert_eq!(
+            journal::initial_replay_action(&attempt, on_provider.as_deref()).unwrap(),
+            InitialReplayAction::Create,
+            "run {run} must create a sandbox"
+        );
+        listed.lock().unwrap().push("tg-a".to_string());
+        attempt.object = Some("tg-a".to_string());
+        attempt.advance(InitialPhase::Created);
+        journal::write_initial("tg-a", &attempt).unwrap();
+
+        let rollback_listed = Arc::clone(&listed);
+        let guard = provision_guard_for_ensure_result(
+            true,
+            "tg-a".to_string(),
+            Box::new(move |name| {
+                crate::agent_teardown::destroy_and_clear_markers(
+                    Some(&mut ListedSandboxes(rollback_listed)),
+                    "sprites",
+                    "/wt/a",
+                    name,
+                    &mut std::time::Instant::now,
+                    &mut |_| {},
+                )
+                .map_err(anyhow::Error::msg)
+            }),
+        );
+        let Err(error) = finish_provisioning_with_rollback(
+            Err(anyhow::anyhow!("Prepare workspace failed")),
+            guard,
+        ) else {
+            panic!("failed provisioning remains an error");
+        };
+        assert!(format!("{error:#}").contains("was destroyed"), "{error:#}");
+        assert!(listed.lock().unwrap().is_empty());
+        assert_eq!(journal::read_initial_result("tg-a").unwrap(), None);
+    }
+}
+
 #[test]
 fn successful_provisioning_keeps_the_new_sandbox() {
     let calls = Arc::new(AtomicUsize::new(0));

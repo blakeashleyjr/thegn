@@ -497,15 +497,30 @@ pub enum InitialReplayAction {
 }
 
 /// Decide whether a provider listing can safely satisfy a persisted initial
-/// attempt. Ambiguous generic same-name resources are never adopted.
+/// attempt. Ambiguous generic same-name resources are never adopted. A refusal
+/// names the command that clears the attempt.
 pub fn initial_replay_action(
     attempt: &InitialAttempt,
     listed_object: Option<&str>,
 ) -> io::Result<InitialReplayAction> {
     let invalid = || {
+        let sandbox = &attempt.sandbox;
+        let worktree = &attempt.worktree;
+        let remedy = if listed_object.is_some() {
+            format!(
+                "the provider lists a sandbox with that name that this attempt cannot prove it \
+                 created; check it first, then `thegn env down --worktree {worktree}` destroys it \
+                 and clears the attempt"
+            )
+        } else {
+            format!(
+                "the provider no longer lists the sandbox this attempt created; run `thegn env \
+                 down --worktree {worktree}` to clear the attempt, then retry"
+            )
+        };
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "initial provider object is unverified",
+            format!("initial provider object is unverified for sandbox {sandbox}: {remedy}"),
         )
     };
     match (attempt.phase, listed_object) {
@@ -848,6 +863,13 @@ mod tests {
         );
         assert!(initial_replay_action(&attempt, Some("provider-object-2")).is_err());
         assert!(initial_replay_action(&attempt, None).is_err());
+        let message = initial_replay_action(&attempt, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("thegn env down --worktree /workspace"),
+            "{message}"
+        );
     }
 
     #[test]
