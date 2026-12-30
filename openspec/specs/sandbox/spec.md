@@ -2372,6 +2372,23 @@ input.
 - **THEN** the remote login shell passes only the fixed wrapper to the script
   interpreter, and the value reaches the command as literal data
 
+### Requirement: Checkpoint restore refuses to discard unpulled work
+
+`thegn env restore` SHALL pull the sandbox's commits before it sends the
+restore request. When the pull fails, cannot bring the sandbox's work home, or
+cannot prove the sandbox clean or present, the command SHALL fail without
+sending the restore request. With `--force` it SHALL warn and restore.
+
+#### Scenario: A failed pull stops the restore
+
+- **WHEN** `thegn env restore <id>` runs and the pull from a listed sandbox fails
+- **THEN** the command returns an error and no restore request is sent
+
+#### Scenario: Force accepts the loss
+
+- **WHEN** the same command runs with `--force`
+- **THEN** it warns that unpulled work is lost and restores the checkpoint
+
 ### Requirement: SSH worktree commits can be pulled back and cleaned up
 
 For an SSH env whose worktree is recorded at a remote path, `thegn env pull`
