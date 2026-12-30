@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import plistlib
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 from pathlib import Path
@@ -134,6 +136,39 @@ class MacHostRecipeTests(unittest.TestCase):
             path = RECIPE / script
             subprocess.run(["bash", "-n", str(path)], check=True)
             self.assertIn('[ "$(uname -s)" = Darwin ]', path.read_text(encoding="utf-8"))
+
+    def test_smoke_warns_only_when_system_sleep_is_enabled(self):
+        # The rest of smoke.sh needs a real Mac, so run its own sleep check alone.
+        smoke = (RECIPE / "smoke.sh").read_text(encoding="utf-8")
+        start = smoke.index("# 0 is never")
+        check = smoke[start : smoke.index('if [ "$restart_check" = true ]', start)]
+        helper = next(line for line in smoke.splitlines() if line.startswith("pass() {"))
+        script = f"set -euo pipefail\n{helper}\n{check}echo smoke-continued\n"
+        warning = "warning: this Mac sleeps after 10 idle minutes; run: sudo pmset -a sleep 0"
+        disabled = "ok: system sleep is disabled"
+        for settings, enabled in (
+            (" sleep                10", True),
+            (" sleep                0", False),
+            (" SleepDisabled        1\n sleep                10", False),
+        ):
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as tmp:
+                pmset = Path(tmp) / "pmset"
+                pmset.write_text(
+                    f"#!/bin/sh\n[ \"$*\" = -g ] || exit 1\ncat <<'END'\n{settings}\nEND\n",
+                    encoding="utf-8",
+                )
+                pmset.chmod(0o755)
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("smoke-continued", result.stdout)
+                self.assertEqual(result.stderr.strip(), warning if enabled else "")
+                self.assertEqual(disabled in result.stdout, not enabled)
 
     def test_install_never_puts_the_seal_key_on_a_command_line(self):
         install = (RECIPE / "install.sh").read_text(encoding="utf-8")

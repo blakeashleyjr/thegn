@@ -487,7 +487,8 @@ fn caffeinate_starts_with_the_job_pid_and_ends_with_the_job() {
         &rig.home.join(".cargo/bin/caffeinate"),
         "#!/bin/sh\necho \"$*\" >\"$HOME/caf.args\"\necho $$ >\"$HOME/caf.pid.tmp\"\n\
          mv \"$HOME/caf.pid.tmp\" \"$HOME/caf.pid\"\n\
-         while kill -0 \"$3\" 2>/dev/null; do sleep 0.1; done\n: >\"$HOME/caf.done\"\n",
+         n=0\nwhile kill -0 \"$3\" 2>/dev/null && [ $n -lt 200 ]; do sleep 0.1; n=$((n + 1)); done\n\
+         kill -0 \"$3\" 2>/dev/null || : >\"$HOME/caf.done\"\n",
     );
     let result = submit(
         &rig.runner(),
