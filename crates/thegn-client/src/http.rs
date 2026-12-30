@@ -258,10 +258,7 @@ mod tests {
     #[test]
     fn only_a_complete_self_delimited_response_survives_a_failed_read() {
         let complete: [(&[u8], &[u8]); 3] = [
-            (
-                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi",
-                b"hi",
-            ),
+            (b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi", b"hi"),
             (
                 b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
                 b"hi",
