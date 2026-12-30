@@ -463,6 +463,26 @@ async fn absent_session_with_an_unknown_replacement_is_not_retained() {
     assert!(tab.pane_sessions.is_empty());
 }
 
+/// A split pane whose live session drops exits without a code. Its leaf, its
+/// sibling and its session record all stay for the reattach.
+#[tokio::test(start_paused = true)]
+async fn live_split_pane_that_loses_its_transport_keeps_its_leaf() {
+    if !crate::platform::sound_process::test_support::UNIX {
+        return;
+    }
+    let mut h = Harness::new(GroupKind::Branch);
+    h.split();
+    h.attach_live().await;
+    h.cut_transport();
+    let code = h.relay_exit().await;
+    assert_eq!(code, None);
+    assert!(h.handle_exit(code, 10), "the loop must retry the leaf");
+    let tab = &h.session.worktrees[0].tabs[0];
+    assert_eq!(tab.center.pane_ids(), vec![LEAF, SIBLING]);
+    assert_eq!(tab.pane_sessions[&LEAF].session, "warm-1");
+    assert_eq!(h.source.opens.load(Ordering::SeqCst), 0);
+}
+
 /// Output of a session that was live is real history, even when it starts with
 /// the relay's own error text.
 #[tokio::test(start_paused = true)]
