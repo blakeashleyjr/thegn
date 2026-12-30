@@ -125,7 +125,7 @@ remove action keeps the existing close/delete confirmation choices.
 - `Alt-1..9` / `Ctrl-1..9` — jump to worktree / project by slot. The
   `Ctrl-` digits need a terminal that reports modified keys; when it does
   not, thegn stops painting those digits — see [[terminal-compatibility]]
-- `Alt-\`` — bounce between the projects and terminals regions
+- ``Alt-` `` — bounce between the projects and terminals regions
 - `q` or `Esc` — back to the terminal
 
 ## Create
@@ -587,7 +587,7 @@ width:
 - `<` / `>` (or `,` / `.`) — 2 columns a press, while the sidebar has focus
 - `Ctrl-Alt-,` / `Ctrl-Alt-.` — the same nudge from any zone, so you can
   widen the tree without leaving the terminal you are typing in
-  (`sidebar-narrower` / `sidebar-wider`, rebindable, and in the `Ctrl-k`
+  (`sidebar-narrower` / `sidebar-wider`, rebindable, and in the `Ctrl-Space`
   palette)
 - **Drag the separator** — the grab takes the divider **or the pane edge
   beside it** (the two read as one boundary), and the divider keeps its grab
