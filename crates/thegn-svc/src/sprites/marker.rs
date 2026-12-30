@@ -117,6 +117,20 @@ pub fn decide(bytes: &[u8], scope: &OwnerScope, name: &str, now: i64) -> Result<
     Ok(())
 }
 
+/// Whether `owner` itself stamped the marker `bytes` on the sprite `name` under
+/// one of `accounts`. Stricter than [`decide`]: another controller's lapsed
+/// lease does not count, so this identifies the sprite an existing record of
+/// `owner` is about.
+pub fn stamped_by(bytes: &[u8], owner: &str, accounts: &[&str], name: &str) -> bool {
+    serde_json::from_slice::<Marker>(bytes).is_ok_and(|marker| {
+        marker.v == VERSION
+            && !owner.is_empty()
+            && marker.owner == owner
+            && marker.sprite == name
+            && accounts.contains(&marker.account.as_str())
+    })
+}
+
 /// Whether `bytes` is a marker `scope` itself wrote for `name`.
 pub fn is_own(bytes: &[u8], scope: &OwnerScope, name: &str) -> bool {
     parse(bytes, scope, name).is_ok_and(|marker| marker.owner == scope.owner)
@@ -181,6 +195,17 @@ mod tests {
     fn own_marker_is_adoptable_while_leased() {
         let bytes = encode(&scope("ctl-a"), "sx-a", 1000);
         decide(&bytes, &scope("ctl-a"), "sx-a", 1001).unwrap();
+    }
+
+    #[test]
+    fn stamped_by_needs_this_controller_sprite_and_account() {
+        let bytes = encode(&scope("ctl-a"), "sx-a", 0);
+        let both = ["acct1-v2", "acct1-a"];
+        assert!(stamped_by(&bytes, "ctl-a", &both, "sx-a"));
+        assert!(!stamped_by(&bytes, "ctl-b", &both, "sx-a"));
+        assert!(!stamped_by(&bytes, "ctl-a", &["acct1-v2"], "sx-a"));
+        assert!(!stamped_by(&bytes, "ctl-a", &both, "sx-b"));
+        assert!(!stamped_by(b"", "ctl-a", &both, "sx-a"));
     }
 
     #[test]

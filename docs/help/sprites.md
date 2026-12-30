@@ -72,6 +72,15 @@ The default is Sprites 1. Select Sprites 2 for an environment with
 Sprites 1 explicitly. Sprites 2 requires a token for the organization that owns
 the Sprites 2 environment. Use that organization's token reference in
 `api_key_env`; Sprites 1 sprites and tokens are not migrated automatically.
+thegn treats the two versions as separate accounts, even when two environments
+name the same token reference: each is listed on its own, and a sprite recorded
+under one version is not managed through the other. A record written before thegn
+made this distinction does not say which version it is for. Sprites 1 environments
+keep using such a record as before. Reusing or destroying the sprite through
+Sprites 2 needs proof: the creation marker this controller left on that sprite, or
+your word with `thegn env adopt <sprite> --env <env>`. A sprite of the same name is
+not proof. With a Sprites 2 environment configured, `thegn sprite-exec` checks the
+markers of both versions and refuses to guess when they do not settle it.
 
 Literal provider IDs up to 50 bytes keep their configured name. Longer
 token-free IDs resolve to one shared, DNS-safe name derived from the literal.
@@ -176,6 +185,20 @@ account, every environment must opt in with a valid positive ceiling, and the
 largest configured ceiling applies. Without the opt-in, age does not trigger
 automatic destruction. If an environment's provider or ownership scope cannot
 be resolved for a pass, that pass skips lifetime destruction across all accounts.
+
+The background pass also drops ledger records whose sprite is gone, with or
+without the opt-in. If two or more `ready` sprites are gone and the listing
+contains no recorded sprite at all, it keeps the records and warns instead: the
+token may now belong to another organisation. Restore the earlier token to
+manage those sprites. If they are really gone, remove the records with
+`thegn env reap --provider sprites --apply`. The check needs the listing to hold
+none of the recorded sprites, so restore the token before you create new sprites
+with the changed one.
+
+The pass never drops a record from before the two versions were separate accounts,
+because the sprite may be in a version you no longer configure. `env reap` lists
+such a record when its sprite is not in the listing; check the other version, then
+remove it with `--apply`.
 
 ## Hand over Sprites to another controller
 

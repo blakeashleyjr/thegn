@@ -527,7 +527,7 @@ pub(crate) fn provider_for_named_with_key(
 
 /// The ownership scope, memory policy and instance cap every sprites provider
 /// carries. The scope is the controller id plus the credential-free account
-/// fingerprint of `credential_ref` (the Vercel derivation); when the controller
+/// fingerprint of `credential_ref` and the API version; when the controller
 /// id cannot be loaded the scope stays unset, so create and destroy refuse
 /// rather than act on an unrecorded sprite.
 ///
@@ -549,10 +549,13 @@ pub(crate) fn sprites_policy(
             return provider;
         }
     };
-    match provider.account(credential_ref) {
-        Ok(account) => {
-            provider.with_scope(thegn_svc::sprites::ledger::OwnerScope { owner, account })
-        }
+    let accounts = provider
+        .account(credential_ref)
+        .and_then(|account| Ok((account, provider.base_account(credential_ref)?)));
+    match accounts {
+        Ok((account, base)) => provider
+            .with_scope(thegn_svc::sprites::ledger::OwnerScope { owner, account })
+            .with_unversioned_account(base),
         Err(error) => {
             tracing::warn!(target: "thegn::sprites", %error, "sprites: no account fingerprint; create and destroy will refuse");
             provider
@@ -993,6 +996,7 @@ pub(crate) fn provider_sandbox_name_checked(
                         verify_generated_candidate(
                             provider_kind,
                             &account,
+                            sprites_ledger_account(pc).as_deref(),
                             candidate,
                             std::path::Path::new(worktree),
                         )
@@ -1066,8 +1070,15 @@ pub(crate) fn provider_sandbox_name_for_path(
         worktree_path: legacy_worktree_path,
         ..key.clone()
     };
-    let verify =
-        |candidate: &str| verify_generated_candidate(provider_kind, &account, candidate, worktree);
+    let verify = |candidate: &str| {
+        verify_generated_candidate(
+            provider_kind,
+            &account,
+            sprites_ledger_account(&envc.provider).as_deref(),
+            candidate,
+            worktree,
+        )
+    };
     if worktree.to_str().is_none() {
         crate::provider_identity_marker::resolve_or_reserve_native(
             key, legacy_key, derived, &legacy_id, verify,
@@ -1154,9 +1165,22 @@ fn provider_identity_account(
     ))
 }
 
+/// The ownership-ledger account of a sprites env (`None` for other kinds, or
+/// when it cannot be derived). Needs no token.
+fn sprites_ledger_account(pc: &thegn_core::config::EnvProviderConfig) -> Option<String> {
+    if durable_identity_provider_kind(pc) != Some("sprites") {
+        return None;
+    }
+    SpritesProvider::new(&pc.api_base, "", "")
+        .with_api_version(pc.api_version.unwrap_or(1))
+        .account(&token_ref(pc)?)
+        .ok()
+}
+
 fn verify_generated_candidate(
     provider_kind: &str,
     account: &str,
+    sprites_account: Option<&str>,
     candidate: &str,
     worktree: &std::path::Path,
 ) -> anyhow::Result<bool> {
@@ -1180,8 +1204,12 @@ fn verify_generated_candidate(
         let bytes = provider_owner_path_bytes(worktree)?;
         thegn_svc::vps::registry::worktree_owner(&bytes)
     };
+    // The identity key's account names no Sprites API version (a binding must
+    // outlive a version change), while the record's does.
+    let account_matches = record.account == account
+        || (provider_kind == "sprites" && sprites_account.is_some_and(|own| record.account == own));
     anyhow::ensure!(
-        record.owner == expected_owner && record.account == account,
+        record.owner == expected_owner && account_matches,
         "canonical provider id {candidate} has no matching local ownership evidence"
     );
     Ok(true)
@@ -1435,6 +1463,77 @@ mod tests {
             Some(scope),
             "one scope for both factory paths"
         );
+    }
+
+    #[test]
+    fn sprites_api_versions_get_different_accounts() {
+        let _state =
+            crate::testenv::IsolatedState::with_env(&[("TG_TEST_SPRITES_VERSION_TOKEN", "tok")]);
+        let build = |api_version| {
+            let pc = thegn_core::config::EnvProviderConfig {
+                api_version,
+                provider: "sprites".into(),
+                api_key_env: "TG_TEST_SPRITES_VERSION_TOKEN".into(),
+                ..Default::default()
+            };
+            let Ok(Provider::Sprites(provider)) = provider_for_inventory(&pc) else {
+                panic!("a sprites provider");
+            };
+            let account = provider.scope().unwrap().account.clone();
+            assert_eq!(sprites_ledger_account(&pc).as_ref(), Some(&account));
+            (account, provider.unversioned_account().map(str::to_string))
+        };
+        let (default, _) = build(None);
+        let (one, one_older) = build(Some(1));
+        let (two, two_older) = build(Some(2));
+        assert_ne!(one, two);
+        assert_eq!(default, one, "version 1 is the default");
+        // Existing records: version 1's account is the one they already carry.
+        let authority = thegn_svc::provider::authority_key("https://api.sprites.dev/v1").unwrap();
+        assert_eq!(
+            one,
+            thegn_svc::vps::registry::account_fingerprint(
+                "sprites",
+                &authority,
+                "TG_TEST_SPRITES_VERSION_TOKEN"
+            )
+        );
+        assert_eq!(one_older, None);
+        assert_eq!(two_older, Some(one), "version 2 can claim older records");
+    }
+
+    /// A derived id recorded under the API version's account is still this
+    /// host's evidence: the identity key itself names no version.
+    #[test]
+    fn generated_sprite_id_accepts_its_versioned_record() {
+        let _state = crate::testenv::IsolatedState::new();
+        let pc = thegn_core::config::EnvProviderConfig {
+            api_version: Some(2),
+            provider: "sprites".into(),
+            ..Default::default()
+        };
+        let identity = provider_identity_account(&pc, "sprites").unwrap();
+        let own = sprites_ledger_account(&pc).unwrap();
+        assert_ne!(identity, own);
+        let scope = |account: &str| thegn_svc::sprites::ledger::OwnerScope {
+            owner: thegn_svc::vps::controller::controller_id().unwrap(),
+            account: account.into(),
+        };
+        thegn_svc::sprites::ledger::adopt(&scope(&own), "sx-v2", 0).unwrap();
+        thegn_svc::sprites::ledger::adopt(&scope(&identity), "sx-older", 0).unwrap();
+        thegn_svc::sprites::ledger::adopt(&scope("acct1-other"), "sx-other", 0).unwrap();
+        let verify = |name: &str| {
+            verify_generated_candidate(
+                "sprites",
+                &identity,
+                Some(&own),
+                name,
+                std::path::Path::new("/wt/a"),
+            )
+        };
+        assert!(verify("sx-v2").unwrap());
+        assert!(verify("sx-older").unwrap());
+        assert!(verify("sx-other").is_err());
     }
 
     #[test]

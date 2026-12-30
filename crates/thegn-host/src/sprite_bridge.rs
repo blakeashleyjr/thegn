@@ -176,6 +176,7 @@ fn select_provider(cfg: &Config, id: &str) -> Result<(Provider, String)> {
         .and_then(|record| ledger_owner_env(&record.owner));
     let mut candidates = Vec::new();
     let mut providers = Vec::new();
+    let mut unversioned = Vec::new();
     for (name, envc) in cfg
         .env
         .iter()
@@ -183,14 +184,60 @@ fn select_provider(cfg: &Config, id: &str) -> Result<(Provider, String)> {
     {
         let provider = crate::provider_factory::provider_for_named(&envc.provider, id);
         let account = provider.as_ref().and_then(|provider| match provider {
-            Provider::Sprites(provider) => provider.scope().map(|scope| scope.account.clone()),
+            Provider::Sprites(provider) => {
+                if let Some(base) = provider.unversioned_account() {
+                    unversioned.push((candidates.len(), base.to_string()));
+                }
+                provider.scope().map(|scope| scope.account.clone())
+            }
             _ => None,
         });
         candidates.push((name.clone(), account));
         providers.push(provider);
     }
-    let selected = pick_sprites_env_named(id, &candidates, record_account, owner_env.as_deref())
+    let sprites = |index: usize| match providers.get(index) {
+        Some(Some(Provider::Sprites(provider))) => Some(provider),
+        _ => None,
+    };
+    let mut record_account = record_account.map(str::to_owned);
+    if let Some(record) = record
+        .as_ref()
+        .filter(|record| thegn_svc::sprites::ledger::is_unresolved(record))
+    {
+        let checked = older_record_candidates(&candidates, &unversioned, &record.account);
+        let settled = settle_older_record(id, &candidates, &checked, |index| {
+            let provider = sprites(index)?;
+            crate::agent::block_on_provider(|| async {
+                anyhow::Ok(provider.older_record_evidence(id).await)
+            })
+            .unwrap_or_else(|error| {
+                tracing::debug!(target: "thegn::sprites", sprite = id, "older ledger record not checked: {error:#}");
+                None
+            })
+        })
         .map_err(|error| anyhow!(error))?;
+        if let Some((index, proven)) = settled {
+            let claimed = match sprites(index) {
+                Some(provider) => crate::agent::block_on_provider(|| async {
+                    anyhow::Ok(provider.claim_older_record(proven).await)
+                })?,
+                None => false,
+            };
+            if !claimed {
+                return Err(anyhow!(
+                    "sprite-exec: the ledger record for {id} changed or could not be written; run the command again"
+                ));
+            }
+            record_account.clone_from(&candidates[index].1);
+        }
+    }
+    let selected = pick_sprites_env_named(
+        id,
+        &candidates,
+        record_account.as_deref(),
+        owner_env.as_deref(),
+    )
+    .map_err(|error| anyhow!(error))?;
     let env_name = candidates[selected].0.clone();
     let provider = providers
         .into_iter()
@@ -340,6 +387,66 @@ fn write_stdout_line(line: &str) {
 // ---------------------------------------------------------------------------
 // Pure decisions (unit-tested). The streaming below only wires them up.
 // ---------------------------------------------------------------------------
+
+/// The candidates, one per account, whose sprite must be checked before a ledger
+/// record from before accounts named the Sprites API version selects one of them
+/// (`unversioned`: candidate index and its account without the version). Empty
+/// when no candidate uses another version than the record's account: then there
+/// is nothing to confuse it with.
+fn older_record_candidates(
+    candidates: &[(String, Option<String>)],
+    unversioned: &[(usize, String)],
+    record_account: &str,
+) -> Vec<usize> {
+    let versioned: Vec<usize> = unversioned
+        .iter()
+        .filter(|(_, base)| base == record_account)
+        .map(|(index, _)| *index)
+        .collect();
+    if versioned.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, account))| Some((index, account.as_deref()?)))
+        .filter(|(index, account)| *account == record_account || versioned.contains(index))
+        .filter(|(_, account)| seen.insert(*account))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Which of the `checked` candidates an older record is for: the only one whose
+/// sprite proves it (`evidence`). `Ok(None)` = nothing to check. Anything but
+/// exactly one is refused, since the same name may be another sprite.
+fn settle_older_record<R>(
+    id: &str,
+    candidates: &[(String, Option<String>)],
+    checked: &[usize],
+    mut evidence: impl FnMut(usize) -> Option<R>,
+) -> Result<Option<(usize, R)>, String> {
+    if checked.is_empty() {
+        return Ok(None);
+    }
+    let mut proven: Vec<(usize, R)> = checked
+        .iter()
+        .filter_map(|&index| Some((index, evidence(index)?)))
+        .collect();
+    match (proven.pop(), proven.is_empty()) {
+        (Some(only), true) => Ok(Some(only)),
+        _ => {
+            let names = checked
+                .iter()
+                .map(|&index| candidates[index].0.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "sprite-exec: the ledger record for {id} does not say which Sprites API version it is for, and the sprites of that name do not settle it ({names}); choose with `thegn env adopt {id} --env <env>`"
+            ))
+        }
+    }
+}
 
 /// Which candidate env serves a sprite. `candidates` contains the env name and
 /// the provider account fingerprint, when that provider could be built.
@@ -1704,8 +1811,9 @@ mod tests {
         EXIT_REMOTE_LOST, ExecControl, ExecFrame, FromTty, REATTACH_BUDGET_RESET, RemoteModes,
         STREAM_ENDED, StreamEnd, StreamIo, WAKE_NOTICE_AFTER, attempts_after_stream,
         coalesce_input, encode_input, explained_lost_line, hold_ceiling, hold_task_from, lost_line,
-        pick_sprites_env, pick_sprites_env_named, pty_size, pump, reattach_line, reconnect_delays,
-        should_reattach, stream_frames, stream_session, tty_env, tty_mode, with_slow_notice,
+        older_record_candidates, pick_sprites_env, pick_sprites_env_named, pty_size, pump,
+        reattach_line, reconnect_delays, settle_older_record, should_reattach, stream_frames,
+        stream_session, tty_env, tty_mode, with_slow_notice,
     };
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
@@ -2582,6 +2690,44 @@ mod tests {
         let seen = remote.await.unwrap();
         assert_eq!(seen.first(), Some(&ExecControl::Stdin(b"keep".to_vec())));
         assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn an_older_record_selects_only_the_api_version_whose_sprite_proves_it() {
+        let both = [
+            ("one".to_string(), Some("acct".to_string())),
+            ("two".to_string(), Some("acct-v2".to_string())),
+            ("two-again".to_string(), Some("acct-v2".to_string())),
+            ("other".to_string(), Some("acct-x".to_string())),
+        ];
+        let unversioned = [(1, "acct".to_string()), (2, "acct".to_string())];
+        let checked = older_record_candidates(&both, &unversioned, "acct");
+        assert_eq!(checked, [0, 1], "each version's account once");
+        let settle = |proof: &[usize]| {
+            settle_older_record("sx-a", &both, &checked, |index| {
+                proof.contains(&index).then_some(index)
+            })
+        };
+        // The record is version 2's although version 1 matches its account.
+        assert_eq!(settle(&[1]), Ok(Some((1, 1))));
+        assert_eq!(settle(&[0]), Ok(Some((0, 0))));
+        for proof in [&[][..], &[0, 1]] {
+            let error = settle(proof).expect_err("ambiguous");
+            assert!(error.contains("thegn env adopt sx-a"), "{error}");
+            assert!(error.contains("one, two"), "{error}");
+        }
+        // Only the version 2 env is configured: still no match by name.
+        let only_two = &both[1..2];
+        let checked = older_record_candidates(only_two, &[(0, "acct".into())], "acct");
+        assert_eq!(checked, [0]);
+        assert!(settle_older_record("sx-a", only_two, &checked, |_| None::<()>).is_err());
+        // Without a version 2 env there is nothing to check.
+        let checked = older_record_candidates(&both[..1], &[], "acct");
+        assert!(checked.is_empty());
+        assert_eq!(
+            settle_older_record("sx-a", &both[..1], &checked, |_| None::<()>),
+            Ok(None)
+        );
     }
 
     #[test]

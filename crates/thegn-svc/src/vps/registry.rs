@@ -321,7 +321,8 @@ pub struct VpsRecord {
     /// Unix seconds at intent time (the reaper's stale-`creating` clock).
     pub created_at: i64,
     /// Optional identity distinguishing this reservation from same-second replacements.
-    /// On a settled Sprites record, a tag of `crate::sprites::ledger` instead.
+    /// Sprites records use it for API-generation provenance or a settled
+    /// lifecycle tag (see `sprites::ledger`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intent_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]

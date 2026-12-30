@@ -1,0 +1,13 @@
+{
+  "change": "keep-sprites-records-across-accounts",
+  "lifecycle": "delivered-awaiting-archive",
+  "disposition": "alpha-delivery",
+  "owners": [
+    {
+      "issue": "THE-4682",
+      "project": "Client API & Remote Access"
+    }
+  ],
+  "summary": "Sprites ownership records survive a token that moves to another organisation, and each Sprites API version is a separate account whose older records move only on proof.",
+  "delivered_at": "2026-12-30"
+}

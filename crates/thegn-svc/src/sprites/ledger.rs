@@ -46,6 +46,25 @@ pub const LEDGER_PROVIDER: &str = "sprites";
 /// ownership; `thegn env adopt` upgrades it.
 pub const AMBIGUOUS_STATE: &str = "ambiguous";
 
+/// Starts the `intent_id` of every record written since the account fingerprint
+/// named the Sprites API version: such a record's account is known to be right.
+/// Records without it are older (see [`is_unresolved`]).
+const ACCOUNT_STAMP: &str = "sprites-account";
+
+/// Whether `record` is a sprites record from before the account fingerprint
+/// named the API version. Version 1 kept the earlier fingerprint, so such a
+/// record may belong to either version and its account does not say which.
+pub fn is_unresolved(record: &VpsRecord) -> bool {
+    record.provider == LEDGER_PROVIDER
+        && !record.intent_id.as_deref().is_some_and(|id| {
+            id.starts_with(ACCOUNT_STAMP)
+                || id == TAG_ADOPTED
+                || id.starts_with(TAG_RESTORED)
+                || id == TAG_NEW_CREATE
+                || id == TAG_TAKEN_OVER
+        })
+}
+
 /// The `intent_id` tags of settled records.
 const TAG_ADOPTED: &str = "handover:adopted";
 const TAG_RESTORED: &str = "handover:restored:";
@@ -67,7 +86,6 @@ pub fn handover(record: &VpsRecord) -> Option<Handover> {
 pub fn is_new_create(record: &VpsRecord) -> bool {
     record.intent_id.as_deref() == Some(TAG_NEW_CREATE)
 }
-
 /// Who may create and destroy: this host's controller id and the provider
 /// account fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +120,7 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
         },
         ip: String::new(),
         created_at,
-        intent_id: None,
+        intent_id: Some(ACCOUNT_STAMP.into()),
         owner: scope.owner.clone(),
         account: scope.account.clone(),
         worktree: String::new(),
@@ -160,7 +178,18 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     }
     let cap = if cap == 0 { usize::MAX } else { cap };
     let mut intent = record(scope, name, "creating", thegn_core::util::now());
-    intent.intent_id = Some(registry::new_intent_id()?);
+    let intent_id = registry::new_intent_id()?;
+    // A retry over an older record says nothing about that record's API version
+    // until the create itself succeeds, so the replacement stays unresolved.
+    let retries_older = matches!(
+        registry::read_checked_at(dir, name),
+        Ok(Some(existing)) if in_scope(&existing, scope) && is_unresolved(&existing)
+    );
+    intent.intent_id = Some(if retries_older {
+        intent_id
+    } else {
+        format!("{ACCOUNT_STAMP}:{intent_id}")
+    });
     // The other-provider refusal runs under the reserve lock, on the same
     // single strict read as the owner/account checks.
     let mut foreign = None;
@@ -527,6 +556,77 @@ pub fn scoped_record_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<Op
     Ok(registry::read_checked_at(dir, name)?.filter(|record| in_scope(record, scope)))
 }
 
+/// The record for `name` that an older build wrote under account `from`, whose
+/// API version is still unknown (see [`is_unresolved`]). Only this controller's
+/// `ready` and `ambiguous` rows: a `creating` one is a create in flight.
+pub fn older_record(scope: &OwnerScope, from: &str, name: &str) -> Result<Option<VpsRecord>> {
+    older_record_at(&registry::dir(), scope, from, name)
+}
+
+/// [`older_record`] against an explicit ledger directory.
+pub fn older_record_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    from: &str,
+    name: &str,
+) -> Result<Option<VpsRecord>> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    Ok(registry::read_checked_at(dir, name)?.filter(|record| claimable(record, scope, from)))
+}
+
+fn claimable(record: &VpsRecord, scope: &OwnerScope, from: &str) -> bool {
+    let older = OwnerScope {
+        owner: scope.owner.clone(),
+        account: from.to_string(),
+    };
+    is_unresolved(record)
+        && record.state != "creating"
+        && (in_scope(record, &older) || ambiguous_ours(record, &older))
+}
+
+/// Record that the sprite of `expected`, an [`older_record`] under account
+/// `from`, belongs to `scope`'s account.
+///
+/// The record itself cannot say so, and a sprite of the same name proves
+/// nothing: call this only with the sprite's own creation marker, or the user's
+/// explicit confirmation. The row must still be exactly `expected` under the
+/// ledger lock, because the evidence was gathered for that row: a row replaced
+/// meanwhile is left alone (`Ok(false)`). Everything but the account and the
+/// account stamp is kept.
+pub fn claim_unversioned(scope: &OwnerScope, from: &str, expected: &VpsRecord) -> Result<bool> {
+    claim_unversioned_at(&registry::dir(), scope, from, expected)
+}
+
+/// [`claim_unversioned`] against an explicit ledger directory. One locked
+/// read-decide-write.
+pub fn claim_unversioned_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    from: &str,
+    expected: &VpsRecord,
+) -> Result<bool> {
+    let name = expected.name.as_str();
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if scope.owner.is_empty() || scope.account.is_empty() || from.is_empty() {
+        bail!("sprites: no owner scope; refusing to move the record for {name}");
+    }
+    let mut moved = false;
+    registry::update_locked_at(dir, name, |existing| {
+        Ok(existing
+            .filter(|record| record == expected && claimable(record, scope, from))
+            .map(|record| {
+                moved = true;
+                VpsRecord {
+                    account: scope.account.clone(),
+                    intent_id: Some(ACCOUNT_STAMP.into()),
+                    ..record
+                }
+            }))
+    })
+    .with_context(|| format!("sprites: cannot move the ledger record for {name}"))?;
+    Ok(moved)
+}
+
 /// Mark `name` `ready` after a successful create.
 pub fn commit(scope: &OwnerScope, name: &str) -> Result<()> {
     commit_at(&registry::dir(), scope, name)
@@ -537,6 +637,12 @@ pub fn commit(scope: &OwnerScope, name: &str) -> Result<()> {
 /// the intent's `created_at`); an absent record (forgotten meanwhile) or one
 /// held by another controller, account or provider is refused.
 pub fn commit_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
+    commit_tagged_at(dir, scope, name, Some(ACCOUNT_STAMP))
+}
+
+/// [`commit_at`] for a sprite that already existed and that only the earlier
+/// record claims: an older record stays unresolved ([`is_unresolved`]).
+pub fn commit_existing_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
     commit_tagged_at(dir, scope, name, None)
 }
 
@@ -550,7 +656,11 @@ fn commit_tagged_at(dir: &Path, scope: &OwnerScope, name: &str, tag: Option<&str
     registry::checked_name(name).context("sprites: invalid sprite name")?;
     registry::update_locked_at(dir, name, |existing| match existing {
         Some(existing) if in_scope(&existing, scope) => Ok(Some(VpsRecord {
-            intent_id: tag.map(str::to_string),
+            intent_id: match tag {
+                Some(tag) => Some(tag.to_string()),
+                None if is_unresolved(&existing) => None,
+                None => Some(ACCOUNT_STAMP.into()),
+            },
             ..record(scope, name, "ready", existing.created_at)
         })),
         Some(existing) if existing.provider != LEDGER_PROVIDER => bail!(
@@ -974,6 +1084,113 @@ mod tests {
             );
             assert!(registry::read_checked_at(&dir, "sx-row").unwrap().is_none());
         }
+    }
+
+    /// A record as written before the account named the API version.
+    fn older(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRecord {
+        VpsRecord {
+            intent_id: None,
+            ..record(scope, name, state, created_at)
+        }
+    }
+
+    #[test]
+    fn claim_unversioned_moves_only_this_controllers_older_record() {
+        let (_state, dir) = ledger();
+        let to = other_account(); // same controller, the versioned account
+        let mut old = older(&scope(), "sx-a", "ready", 1234);
+        old.worktree = "/wt/a".into();
+        let kept = [
+            older(&other_owner(), "sx-foreign", "ready", 1),
+            older(&scope(), "sx-gone", "disowned", 1),
+            older(&scope(), "sx-inflight", "creating", 1),
+            record(&scope(), "sx-v1", "ready", 1),
+        ];
+        for row in kept.iter().chain([&old]) {
+            registry::write_at(dir.path(), row).unwrap();
+        }
+
+        assert!(claim_unversioned_at(dir.path(), &to, "acct1-a", &old).unwrap());
+        let moved = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        assert!(!is_unresolved(&moved));
+        assert_eq!(
+            moved,
+            VpsRecord {
+                account: to.account.clone(),
+                intent_id: moved.intent_id.clone(),
+                ..old.clone()
+            },
+            "everything else is kept"
+        );
+        prove_owned_at(dir.path(), &to, "sx-a", &[]).unwrap();
+        assert!(
+            !claim_unversioned_at(dir.path(), &to, "acct1-a", &old).unwrap(),
+            "already moved"
+        );
+
+        for row in &kept {
+            assert!(
+                !claim_unversioned_at(dir.path(), &to, "acct1-a", row).unwrap(),
+                "{}",
+                row.name
+            );
+            let after = registry::read_checked_at(dir.path(), &row.name).unwrap();
+            assert_eq!(after.as_ref(), Some(row));
+        }
+    }
+
+    /// The evidence was gathered for the observed row; a create that replaced it
+    /// meanwhile keeps its intent and can still commit it.
+    #[test]
+    fn claim_unversioned_leaves_a_row_replaced_since_it_was_observed() {
+        let (_state, dir) = ledger();
+        let observed = older(&scope(), "sx-a", "ready", 1234);
+        registry::write_at(dir.path(), &observed).unwrap();
+        reserve_at(dir.path(), &scope(), "sx-a", 0)
+            .unwrap()
+            .preserve();
+        let intent = registry::read_checked_at(dir.path(), "sx-a").unwrap();
+        let claimed = claim_unversioned_at(dir.path(), &other_account(), "acct1-a", &observed);
+        assert!(!claimed.unwrap());
+        assert_eq!(
+            registry::read_checked_at(dir.path(), "sx-a").unwrap(),
+            intent
+        );
+        commit_at(dir.path(), &scope(), "sx-a").unwrap();
+    }
+
+    #[test]
+    fn a_retry_over_an_older_record_resolves_it_only_when_it_creates_the_sprite() {
+        for created in [true, false] {
+            let (_state, dir) = ledger();
+            registry::write_at(dir.path(), &older(&scope(), "sx-a", "ready", 1)).unwrap();
+            let read = || {
+                registry::read_checked_at(dir.path(), "sx-a")
+                    .unwrap()
+                    .unwrap()
+            };
+            reserve_at(dir.path(), &scope(), "sx-a", 0)
+                .unwrap()
+                .preserve();
+            assert!(is_unresolved(&read()));
+            if created {
+                commit_at(dir.path(), &scope(), "sx-a").unwrap();
+            } else {
+                commit_existing_at(dir.path(), &scope(), "sx-a").unwrap();
+            }
+            assert_eq!(is_unresolved(&read()), !created);
+        }
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &scope(), "sx-new", 0)
+            .unwrap()
+            .preserve();
+        commit_existing_at(dir.path(), &scope(), "sx-new").unwrap();
+        let fresh = registry::read_checked_at(dir.path(), "sx-new")
+            .unwrap()
+            .unwrap();
+        assert!(!is_unresolved(&fresh), "a new record is never unresolved");
     }
 
     #[test]
