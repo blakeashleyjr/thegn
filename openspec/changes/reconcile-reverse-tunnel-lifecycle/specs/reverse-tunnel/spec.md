@@ -31,8 +31,11 @@ connected.
 ### Requirement: Reverse tunnels end with their worktree
 
 The host SHALL run reverse tunnels only for the active worktree. Switching to
-another worktree, closing the worktree, or destroying it SHALL stop its tunnels,
-including any that an earlier connect has not started yet. When the provider
+another worktree or to a terminal, closing the worktree, or destroying it SHALL
+stop its tunnels, including any that an earlier connect has not started yet.
+A close SHALL stop only the tunnels of the activation being closed. Before a
+provider sandbox is destroyed or recycled, the host SHALL stop the worktree's
+tunnels and SHALL NOT arm new ones until the teardown ends. When the provider
 answers a tunnel's exec open with HTTP 404, the host SHALL stop reconnecting
 that tunnel; any other failure SHALL keep the bounded reconnect.
 
@@ -46,6 +49,23 @@ that tunnel; any other failure SHALL keep the bounded reconnect.
 
 - **WHEN** a worktree is left or closed while its connect is still in flight
 - **THEN** that connect starts no tunnel when it finishes
+
+#### Scenario: Terminal selected from the launch worktree
+
+- **WHEN** thegn was launched inside a provider worktree and the user switches
+  from that worktree to a terminal
+- **THEN** the worktree's tunnels stop and the terminal arms none
+
+#### Scenario: Reopened worktree outlives the old close
+
+- **WHEN** a closed worktree is opened again before its background cleanup runs
+- **THEN** that cleanup leaves the new tunnels running
+
+#### Scenario: Teardown holds tunnels off
+
+- **WHEN** the teardown checks admit a provider destroy or recycle
+- **THEN** the worktree's tunnels are stopped before the provider call starts
+- **AND** a connect during the teardown arms no tunnel
 
 #### Scenario: Deleted sandbox ends the reconnect loop
 

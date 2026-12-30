@@ -163,8 +163,8 @@ pub(crate) fn background_close_with(
     path: &str,
     snap: CloseSnapshot,
 ) {
-    // First: a tunnel left running would wake the sandbox during the steps below.
-    crate::revtunnel::stop_worktree(path);
+    // Reverse tunnels were stopped when the close was requested. This runs later
+    // and only has the path, so a stop here could hit a reopened worktree.
     crate::agent::deregister_vpn(path);
     crate::agent::deproject(path);
     if let Err(error) = crate::agent::deprovision_sync(path) {
@@ -229,13 +229,22 @@ mod tests {
     use thegn_core::store::WorkspaceStore;
 
     #[tokio::test]
-    async fn closing_a_worktree_aborts_its_reverse_tunnels() {
+    async fn a_delayed_close_keeps_the_reopened_worktrees_tunnels() {
         let _state = crate::testenv::IsolatedState::new();
         let tunnels = crate::revtunnel::ReverseTunnelSupervisor::global_for_test();
-        let path = "/wt/close-stops-tunnels";
-        let task = tokio::spawn(std::future::pending());
-        let abort = task.abort_handle();
-        tunnels.track_for_test(path, 8484, task);
+        let path = "/wt/close-then-reopen";
+        let closing = tunnels.activate(path);
+        let old = tokio::spawn(std::future::pending());
+        let old_abort = old.abort_handle();
+        assert!(tunnels.arm_for_test(&closing, 8484, old));
+
+        // The close is requested, then the path is opened again before the
+        // queued cleanup runs.
+        crate::revtunnel::stop_worktree(path);
+        crate::revtunnel::wait_finished(&old_abort).await;
+        let reopened = tunnels.activate(path);
+        let new = tokio::spawn(std::future::pending());
+        assert!(tunnels.arm_for_test(&reopened, 8484, new));
 
         let snap = CloseSnapshot {
             location: Ok(None),
@@ -246,8 +255,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!tunnels.has(path, 8484));
-        assert!(abort.is_finished(), "closing aborts the tunnel task");
+        assert!(tunnels.has(path, 8484), "the new tunnel survives");
+        assert!(
+            tunnels.arm_for_test(&reopened, 5432, tokio::spawn(std::future::pending())),
+            "the new activation is still current"
+        );
+        tunnels.stop_worktree(path);
     }
 
     #[test]

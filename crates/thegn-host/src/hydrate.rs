@@ -1125,6 +1125,16 @@ pub(crate) fn active_is_terminal(session: &crate::session::Session) -> bool {
         .is_some_and(|g| g.kind == crate::session::GroupKind::Terminal)
 }
 
+/// The active group's own worktree path: `None` for a terminal, a group with
+/// no dir, or an empty session. Unlike [`active_tab_path`] it never falls back
+/// to the process cwd, which may be an unrelated worktree.
+pub(crate) fn selected_worktree_path(session: &crate::session::Session) -> Option<&str> {
+    session
+        .active_group()
+        .filter(|g| g.kind != crate::session::GroupKind::Terminal && !g.path.is_empty())
+        .map(|g| g.path.as_str())
+}
+
 pub(crate) fn active_tab_path(session: &crate::session::Session) -> std::path::PathBuf {
     session
         .active_group()

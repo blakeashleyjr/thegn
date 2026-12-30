@@ -2719,20 +2719,27 @@ fn reconcile_tunnels_before_bridge_return(
 fn connect_worktree_bridge(
     sup: &crate::bridge_sup::BridgeSupervisor,
     rsup: &crate::revtunnel::ReverseTunnelSupervisor,
-    worktree: &std::path::Path,
+    session: &crate::session::Session,
     cfg: &thegn_core::config::Config,
     host_cache_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 ) {
+    let wt = active_tab_path(session);
     // Reserve the close-race ticket before dispatching work that may block on
     // Git location or environment/provider preparation.
-    let ticket = sup.begin_connect(&worktree.to_string_lossy());
+    let ticket = sup.begin_connect(&wt.to_string_lossy());
     // Every switch passes through here: this stops the tunnels of the worktree
-    // being left, whatever its placement.
-    let tunnel_ticket = rsup.activate(&worktree.to_string_lossy());
+    // being left, whatever its placement. Not keyed on `wt`: for a terminal
+    // that is the process cwd, which can be the worktree being left.
+    let tunnel_ticket = match crate::hydrate::selected_worktree_path(session) {
+        Some(selected) => Some(rsup.activate(selected)),
+        None => {
+            rsup.deactivate();
+            None
+        }
+    };
     let sup = sup.clone();
     let rsup = rsup.clone();
     let cfg = cfg.clone();
-    let wt = worktree.to_path_buf();
     tokio::task::spawn_blocking(move || {
         // Everything below is off-loop, INCLUDING the location resolve: this
         // runs on every worktree switch, and `GitLoc::for_worktree` opens the
@@ -2850,13 +2857,16 @@ fn connect_worktree_bridge(
                 }
             }
             if reconcile_tunnels_before_bridge_return(bridge_was_connected, || {
+                let Some(ticket) = &tunnel_ticket else {
+                    return;
+                };
                 rsup.start_all(crate::revtunnel::StartAllArgs {
                     handle: &tokio::runtime::Handle::current(),
                     cfg: &cfg,
                     env: &env,
                     sandbox_id: &p.id,
                     bridge,
-                    ticket: &tunnel_ticket,
+                    ticket,
                     tunnels,
                 });
             }) {
@@ -11988,6 +11998,11 @@ async fn event_loop<T: Terminal>(
         // dir: every terminal resolves to the same cwd, so a terminal→terminal
         // switch was invisible here and the env chips stayed stale.
         let current_key = crate::hydrate::active_slice_key(&session);
+        // An empty session keys on the process cwd, so losing the last group of
+        // a worktree thegn was launched in is not a key change below.
+        if crate::hydrate::selected_worktree_path(&session).is_none() {
+            reverse_tunnel_supervisor.deactivate();
+        }
         if !crate::remote_mode::active()
             && last_active_worktree.as_deref() != Some(current_key.as_path())
         {
@@ -12010,7 +12025,7 @@ async fn event_loop<T: Terminal>(
             connect_worktree_bridge(
                 &bridge_sup,
                 &reverse_tunnel_supervisor,
-                &current_worktree,
+                &session,
                 keymap.config(),
                 std::sync::Arc::clone(&host_cache_port),
             );
@@ -37058,6 +37073,7 @@ mod terminal_tests;
 #[cfg(test)]
 mod bridge_tunnel_reconcile_tests {
     use super::{connect_worktree_bridge, reconcile_tunnels_before_bridge_return};
+    use crate::session::{GroupKind, Session, WorktreeGroup};
 
     #[tokio::test]
     async fn switching_worktrees_aborts_the_left_worktrees_tunnels() {
@@ -37066,29 +37082,63 @@ mod bridge_tunnel_reconcile_tests {
         let tunnels = crate::revtunnel::ReverseTunnelSupervisor::new();
         let cfg = thegn_core::config::Config::default();
         let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
-        let switch_to = |path: &str| {
-            connect_worktree_bridge(
-                &bridges,
-                &tunnels,
-                std::path::Path::new(path),
-                &cfg,
-                port.clone(),
-            )
+        let mut session = Session::default();
+        for name in ["provider", "other"] {
+            let path = format!("/wt/{name}");
+            session.add_group(WorktreeGroup::new(name, GroupKind::Branch, path));
+        }
+        let switch_to = |session: &mut Session, index: usize| {
+            session.switch_to(index);
+            connect_worktree_bridge(&bridges, &tunnels, session, &cfg, port.clone());
         };
 
-        switch_to("/wt/provider");
+        switch_to(&mut session, 0);
         let task = tokio::spawn(std::future::pending());
         let abort = task.abort_handle();
         tunnels.track_for_test("/wt/provider", 8484, task);
 
-        switch_to("/wt/provider");
-        tokio::task::yield_now().await;
-        assert!(!abort.is_finished(), "reselecting keeps the tunnel");
+        switch_to(&mut session, 0);
+        assert!(
+            tunnels.has("/wt/provider", 8484),
+            "reselecting keeps the tunnel"
+        );
 
-        switch_to("/wt/other");
-        tokio::task::yield_now().await;
-        assert!(abort.is_finished(), "leaving aborts the tunnel task");
+        switch_to(&mut session, 1);
         assert!(!tunnels.has("/wt/provider", 8484));
+        crate::revtunnel::wait_finished(&abort).await;
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_terminal_aborts_tunnels_of_the_launch_dir_worktree() {
+        let _state = crate::testenv::IsolatedState::new();
+        let bridges = crate::bridge_sup::BridgeSupervisor::new(std::sync::Arc::new(|| {}));
+        let tunnels = crate::revtunnel::ReverseTunnelSupervisor::new();
+        let cfg = thegn_core::config::Config::default();
+        let port = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0));
+        // thegn was launched inside the provider worktree, so the terminal's
+        // fallback directory is that worktree.
+        let cwd = std::env::current_dir().unwrap();
+        let path = cwd.to_string_lossy().into_owned();
+        let mut session = Session::default();
+        session.add_group(WorktreeGroup::new(
+            "provider",
+            GroupKind::Branch,
+            path.clone(),
+        ));
+        session.add_group(WorktreeGroup::terminal("shell"));
+
+        session.switch_to(0);
+        connect_worktree_bridge(&bridges, &tunnels, &session, &cfg, port.clone());
+        let task = tokio::spawn(std::future::pending());
+        let abort = task.abort_handle();
+        tunnels.track_for_test(&path, 8484, task);
+
+        session.switch_to(1);
+        assert_eq!(super::active_tab_path(&session), cwd);
+        connect_worktree_bridge(&bridges, &tunnels, &session, &cfg, port);
+
+        assert!(!tunnels.has(&path, 8484));
+        crate::revtunnel::wait_finished(&abort).await;
     }
 
     #[test]

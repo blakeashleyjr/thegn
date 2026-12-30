@@ -192,8 +192,10 @@ reconnects reuse them. When thegn next arms the worktree's reverse tunnels
 `reverse_max_connections` changed is restarted with the new values, and a
 tunnel whose port is no longer requested (a removed
 `[sandbox.home] reverse_forwards` spec, or no host nix cache) is stopped. Only the
-active worktree has reverse tunnels: switching away from it, closing it or
-destroying it stops them, and switching back starts them again. A tunnel also
+active worktree has reverse tunnels: switching away from it (also to a
+terminal), closing it or destroying it stops them, and switching back starts
+them again. If destroying its sandbox fails, they return the next time you
+switch to the worktree. A tunnel also
 stops when the provider reports that the sandbox no longer exists. The
 idle, lifetime and write-stall deadlines are configurable; the dial timeout
 and retry behavior stay fixed. A local write stall closes that connection, while a stall of

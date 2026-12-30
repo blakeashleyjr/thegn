@@ -231,6 +231,9 @@ fn tunnel_exec_argv(
 struct Active {
     worktree: Option<String>,
     generation: u64,
+    /// Worktrees whose sandbox is being destroyed or recycled, with the number
+    /// of `StoppedHold`s on each. No ticket for one is ever admitted.
+    held: HashMap<String, usize>,
 }
 
 /// Permission to arm tunnels for one activation of a worktree. Arming happens
@@ -258,11 +261,49 @@ pub(crate) fn set_global(sup: ReverseTunnelSupervisor) {
     }
 }
 
-/// Stop a closed or destroyed worktree's tunnels by host path.
+/// Stop a closing worktree's tunnels by host path. Call it where the close is
+/// decided, not from queued cleanup: by then the path may be open again.
 pub(crate) fn stop_worktree(worktree: &str) {
     if let Some(sup) = GLOBAL.get() {
         sup.stop_worktree(worktree);
     }
+}
+
+/// Stop a worktree's tunnels and keep them stopped until the hold is dropped.
+/// `None` in a process without a supervisor. Blocks briefly: off-loop only.
+pub(crate) fn hold_stopped(worktree: &str) -> Option<StoppedHold> {
+    GLOBAL.get().map(|sup| sup.hold_stopped(worktree))
+}
+
+/// Keeps one worktree from arming tunnels while its sandbox is torn down.
+/// Tickets issued before or during the hold stay stale after it ends.
+pub(crate) struct StoppedHold {
+    sup: ReverseTunnelSupervisor,
+    worktree: String,
+}
+
+impl Drop for StoppedHold {
+    fn drop(&mut self) {
+        let mut active = lock(&self.sup.active);
+        if let Some(count) = active.held.get_mut(&self.worktree) {
+            *count -= 1;
+            if *count == 0 {
+                active.held.remove(&self.worktree);
+            }
+        }
+    }
+}
+
+/// Wait for an aborted tunnel task to be canceled by its runtime.
+#[cfg(test)]
+pub(crate) async fn wait_finished(task: &tokio::task::AbortHandle) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the tunnel task ends");
 }
 
 #[derive(Clone, Default)]
@@ -297,10 +338,11 @@ impl ReverseTunnelSupervisor {
 
     /// Make `worktree` the active one: tunnels of every other worktree are
     /// stopped, and the returned ticket lets the off-loop connect arm this one.
+    /// While its sandbox is being torn down the ticket arms nothing.
     pub(crate) fn activate(&self, worktree: &str) -> ArmTicket {
         let mut active = lock(&self.active);
         active.generation = active.generation.wrapping_add(1);
-        active.worktree = Some(worktree.to_string());
+        active.worktree = (!active.held.contains_key(worktree)).then(|| worktree.to_string());
         lock(&self.tasks).retain(|(wt, _), (_, task)| {
             let keep = wt == worktree;
             if !keep {
@@ -312,6 +354,51 @@ impl ReverseTunnelSupervisor {
             worktree: worktree.to_string(),
             generation: active.generation,
         }
+    }
+
+    /// No worktree is selected (a terminal, or an empty session): stop every
+    /// tunnel, including any a connect still in flight would start.
+    pub(crate) fn deactivate(&self) {
+        let mut active = lock(&self.active);
+        active.worktree = None;
+        for (_, (_, task)) in lock(&self.tasks).drain() {
+            task.abort();
+        }
+    }
+
+    /// See the free function `hold_stopped`.
+    fn hold_stopped(&self, worktree: &str) -> StoppedHold {
+        let stopped = {
+            let mut active = lock(&self.active);
+            *active.held.entry(worktree.to_string()).or_insert(0) += 1;
+            if active.worktree.as_deref() == Some(worktree) {
+                active.worktree = None;
+            }
+            prune_worktree(&mut lock(&self.tasks), worktree, &[])
+        };
+        // An abort only takes effect once the runtime polls the task. Give it a
+        // moment, so the exec is closed before the sandbox is destroyed.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while stopped.iter().any(|task| !task.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        StoppedHold {
+            sup: self.clone(),
+            worktree: worktree.to_string(),
+        }
+    }
+
+    /// Register a tunnel task if `ticket` is still admitted, as `start` does
+    /// but without a provider. Returns whether it was registered.
+    #[cfg(test)]
+    pub(crate) fn arm_for_test(&self, ticket: &ArmTicket, port: u16, task: JoinHandle<()>) -> bool {
+        let active = lock(&self.active);
+        if !active.admits(ticket) {
+            task.abort();
+            return false;
+        }
+        self.track_for_test(&ticket.worktree, port, task);
+        true
     }
 
     /// Register a tunnel task without a provider, for tests of the callers
@@ -334,12 +421,16 @@ impl ReverseTunnelSupervisor {
         GLOBAL.get_or_init(Self::new).clone()
     }
 
-    /// Whether a tunnel is already running for `(worktree, sandbox_port)`.
+    /// Whether a live tunnel task exists for `(worktree, sandbox_port)`. False
+    /// once its loop ended because the sandbox is gone.
     #[allow(dead_code)] // public API; exercised by tests, not yet by non-test callers
     pub fn has(&self, worktree: &str, sandbox_port: u16) -> bool {
         self.tasks
             .lock()
-            .map(|t| t.contains_key(&(worktree.to_string(), sandbox_port)))
+            .map(|t| {
+                t.get(&(worktree.to_string(), sandbox_port))
+                    .is_some_and(|(_, task)| !task.is_finished())
+            })
             .unwrap_or(false)
     }
 
@@ -401,8 +492,8 @@ impl ReverseTunnelSupervisor {
             // the tunnel permanently — the entry stayed in the map so `start`
             // never re-ran it — which surfaces in-sandbox as `ConnectionRefused`
             // on the injected proxy URL. Now we reconnect with bounded backoff;
-            // the task ends when `activate` or `stop_worktree` aborts it, or when
-            // the provider says the sandbox no longer exists.
+            // the task ends when the supervisor aborts it (switch, close,
+            // teardown), or when the provider says the sandbox no longer exists.
             let mut backoff = BACKOFF_BASE;
             loop {
                 let started = Instant::now();
@@ -535,8 +626,8 @@ impl ReverseTunnelSupervisor {
         }
     }
 
-    /// Stop and forget all tunnels for `worktree` (called when it is closed or
-    /// destroyed), including any a connect still in flight would start.
+    /// Stop and forget all tunnels for `worktree` (called when it is closed),
+    /// including any a connect still in flight would start.
     pub fn stop_worktree(&self, worktree: &str) {
         let mut active = lock(&self.active);
         if active.worktree.as_deref() == Some(worktree) {
@@ -877,11 +968,8 @@ mod tests {
             "127.0.0.1:9000".into(),
             limits(8, changed_deadlines),
         );
-        rt.block_on(async { tokio::task::yield_now().await });
-        assert!(
-            first_abort.is_finished(),
-            "changed start aborts old supervisor"
-        );
+        // The changed start aborts the old supervisor.
+        rt.block_on(wait_finished(&first_abort));
         let tasks = sup.tasks.lock().unwrap();
         let (identity, _) = &tasks[&key];
         assert_eq!(identity.max_connections, 8);
@@ -935,13 +1023,10 @@ mod tests {
         let second = abort_handle(&sup, "/wt/a");
         start_plain(&sup, &handle, &ticket, api, "sandbox-2", b"two");
         let third = abort_handle(&sup, "/wt/a");
-        tokio::task::yield_now().await;
 
-        assert!(first.is_finished(), "a new sandbox id replaces the task");
-        assert!(
-            second.is_finished(),
-            "a new bridge digest replaces the task"
-        );
+        // A new sandbox id replaces the first task, a new digest the second.
+        wait_finished(&first).await;
+        wait_finished(&second).await;
         assert!(!third.is_finished());
         sup.stop_worktree("/wt/a");
     }
@@ -970,6 +1055,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_held_worktree_arms_nothing_until_a_later_activation() {
+        let sup = ReverseTunnelSupervisor::new();
+        let handle = Handle::current();
+        let api = "https://invalid.example";
+
+        let before = sup.activate("/wt/a");
+        let outer = sup.hold_stopped("/wt/a");
+        let inner = sup.hold_stopped("/wt/a");
+        let during = sup.activate("/wt/a");
+        start_plain(&sup, &handle, &during, api, "sandbox", b"one");
+        assert!(!sup.has("/wt/a", 8484), "held");
+        drop(inner);
+        let still_held = sup.activate("/wt/a");
+        start_plain(&sup, &handle, &still_held, api, "sandbox", b"one");
+        assert!(!sup.has("/wt/a", 8484), "the outer hold remains");
+
+        drop(outer);
+        for stale in [&before, &during, &still_held] {
+            start_plain(&sup, &handle, stale, api, "sandbox", b"one");
+            assert!(!sup.has("/wt/a", 8484), "it resolved the old sandbox");
+        }
+        let after = sup.activate("/wt/a");
+        start_plain(&sup, &handle, &after, api, "sandbox", b"one");
+        assert!(sup.has("/wt/a", 8484));
+        sup.stop_worktree("/wt/a");
+    }
+
+    #[tokio::test]
     async fn a_missing_sandbox_ends_the_loop_and_a_later_start_respawns() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -993,13 +1106,8 @@ mod tests {
         let ticket = sup.activate("/wt/a");
         start_plain(&sup, &Handle::current(), &ticket, &api, "sandbox", b"one");
         let first = abort_handle(&sup, "/wt/a");
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while !first.is_finished() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("a 404 ends the reconnect loop");
+        wait_finished(&first).await;
+        assert!(!sup.has("/wt/a", 8484), "an ended loop is not a tunnel");
 
         start_plain(&sup, &Handle::current(), &ticket, &api, "sandbox", b"one");
         assert_ne!(
