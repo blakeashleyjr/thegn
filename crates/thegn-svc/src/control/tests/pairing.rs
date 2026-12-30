@@ -270,6 +270,7 @@ async fn device_pair_reply_reports_unapproved_and_policy_summary() {
     assert_eq!(
         reply["device_policy"]["capability_ids"],
         serde_json::json!([
+            "hello",
             "me",
             "overview.get",
             "sessions.input",

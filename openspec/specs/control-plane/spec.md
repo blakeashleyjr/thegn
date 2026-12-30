@@ -2088,6 +2088,12 @@ feeds SHALL be refused to device credentials.
 - **WHEN** a phone bearer with read scope requests `me` or `sessions.list`
 - **THEN** HTTP allows both requests under the default phone policy
 
+#### Scenario: A phone reads the protocol version
+
+- **WHEN** a phone bearer with read scope requests `hello`, under the default
+  policy or a stored policy that allows `me` but predates `hello`
+- **THEN** HTTP returns the greeting with `proto`
+
 #### Scenario: The default phone policy refuses session opening, killing and pairing
 
 - **WHEN** a phone bearer with admin scope requests `sessions.open`,
