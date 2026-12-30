@@ -491,8 +491,11 @@ SHALL be ignored and future hints SHALL be capped to the maximum supported
 duration from the current time. Relative hints (`Retry-After` seconds,
 `resets_in_seconds`) SHALL be measured from when the failing response arrives,
 not from when the attempt started. For
-streaming requests the proxy SHALL wait a bounded first-byte window before
-falling through to the next lane, cap each buffered SSE line at 1 MiB, and
+streaming requests relayed live the proxy SHALL wait a bounded first-byte window
+before falling through to the next lane. Buffered attempts, including a streaming
+request served by an Anthropic-kind lane, SHALL NOT be held to that window: their
+response headers SHALL be bounded only by the total buffered deadline. The proxy
+SHALL cap each buffered SSE line at 1 MiB, and
 enforce the total stream deadline while sending to the client. Anthropic
 translation SHALL emit tool argument deltas only while the matching content
 block is open, and SHALL open at most 128 tool-call content blocks per stream,
@@ -524,12 +527,18 @@ distinct.
 - **THEN** the request falls through, and the lane remains first choice for the
   next request
 
-#### Scenario: Slow first byte falls through
+#### Scenario: Slow live-stream first byte falls through
 
-- **WHEN** a streaming lane produces no usable output within the first-byte
-  window
+- **WHEN** a live streaming lane produces no usable output within the
+  first-byte window
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
+
+#### Scenario: Slow non-streaming completion is served
+
+- **WHEN** a buffered lane sends its response headers after the first-byte window
+  but within the total buffered deadline
+- **THEN** the proxy serves that response and does not fall through
 
 #### Scenario: A committed stream still accounts after client disconnect
 

@@ -23,6 +23,7 @@ All notable changes to **thegn** are documented here. The format follows
 
 ### Fixed
 
+- Model proxy no longer abandons non-streaming completions that take longer than the 45 s first-byte timeout.
 - The PR queue no longer merges, enables auto-merge on, or deletes the branch of a queued PR you did not author while `own_prs_only` is on (the default). On forges that cannot prove who wrote a PR (anything other than GitHub and GitHub Enterprise), green PRs now stop at `ready`.
 - Model proxy returns the upstream 4xx and message when every lane rejects a request, and a 503 listing each lane's reason with `Retry-After` otherwise; malformed JSON is rejected with 400.
 - `agent run --wait --track` now rebinds its dispatch row to the quota-retry session, so `agent result --row`, `dispatch wait --row` and the JSON `dispatch_run.session` follow the session that actually ran.
