@@ -1415,7 +1415,7 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-config-example test-changelog-lint test-gui-gates demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin test-env-scrub test-devshell-env test-gate-timings test-gate-changed-crates test-fold-regenerate
     @echo "test shell checks passed"
 
 test: _test-shell
@@ -2052,6 +2052,11 @@ test-justfile-bin:
 # `compgen` (THE-3774). Stub binaries; builds and starts nothing.
 test-env-scrub:
     bash test/env-scrub-test.sh
+
+# The fold's regenerate dispatcher routes each conflicted path to its generator
+# and refuses unknown paths (THE-4527). Stub cargo/python3; builds nothing.
+test-fold-regenerate:
+    bash test/fold-regenerate-test.sh
 
 # Nix package identity and license metadata drift regression; pure Python.
 test-nix-metadata:

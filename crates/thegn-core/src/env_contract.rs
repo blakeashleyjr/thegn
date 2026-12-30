@@ -541,6 +541,7 @@ pub const REGISTRY: &[EnvVar] = &[
     var("THEGN_PUSH_PROBE_MISSING_437", Test, "Fixture for the tests in `svc/src/push/mod.rs`."),
     var("THEGN_RATCHET_UPDATE", Test, "Set to 1 to rewrite the architecture ratchet lists."),
     var("THEGN_REAP_WORKTREE", Child, "Worktree path passed to the remote session cleanup script."),
+    var("THEGN_REGENERATE_PATHS", Child, "Newline-separated repo-relative paths that `merge_queue.regenerate_command` must rebuild."),
     var("THEGN_RELEASE_BUILD", Test, "Set to 1 when compiling thegn to stamp a release build; read by the build script."),
     var("THEGN_RELEASE_STAMPED", Test, "Compile-time record of `THEGN_RELEASE_BUILD`, set by the build script; not read at run time."),
     var("THEGN_REMOTE_ENV", Child, "Set to 1 inside a remote environment that thegn opened."),
