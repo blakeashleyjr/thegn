@@ -631,7 +631,8 @@ is never treated as a path.
 The outline targets the focused editor pane's file when it was opened from
 thegn, otherwise a changed file you pick with `f`, otherwise the file
 picker. Language server first, tree-sitter fallback. `r` opens references;
-Esc returns to the outline. With no language server, references say so;
+Esc returns to the outline. With no language server, references say so, and
+remote worktrees say `no language server for remote worktrees`;
 `h` reports when hover is off. A language server for a worktree you are not
 in that sits unused for 30 minutes is stopped and restarts on next use. When
 the worktree's language server is overloaded, outline and hover say

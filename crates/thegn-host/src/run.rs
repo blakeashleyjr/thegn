@@ -3108,6 +3108,7 @@ enum SymbolsFetch {
         key: crate::panel::sections::symbols::OutlineKey,
         rows: Vec<crate::panel::SymbolRow>,
         lsp_busy: bool,
+        lsp_remote: bool,
     },
     Refs {
         root: PathBuf,
@@ -3115,6 +3116,7 @@ enum SymbolsFetch {
         file: String,
         server: bool,
         overloaded: bool,
+        remote: bool,
         rows: Vec<crate::panel::SymbolRow>,
     },
 }
@@ -3146,6 +3148,7 @@ fn spawn_repo_map_fetch(
 enum HoverFetch {
     Popup(crate::hover::HoverPopup),
     Busy,
+    Remote,
 }
 
 struct LspFetchCtx {
@@ -3209,16 +3212,22 @@ fn spawn_outline_fetch(
         // grammar) still gets its LSP outline; a file that resolves to neither
         // is skipped without a read.
         let has_provider = ctx.lsp.resolve_key(&file).is_some() || Lang::from_path(&file).is_some();
-        let (rows, lsp_busy) = if has_provider {
+        let (rows, lsp_busy, lsp_remote) = if has_provider {
             match std::fs::read_to_string(root.join(&file)) {
                 Ok(text) => match outline_rows(&ctx.lsp, &root, &file, &text, &ctx.cancel) {
                     Some(result) => result,
                     None => return,
                 },
-                Err(_) => (Vec::new(), false),
+                // A remote worktree's file is usually not on this host at all, so
+                // the read fails before a client is requested: name that state here.
+                Err(_) => {
+                    let lsp_remote =
+                        ctx.lsp.resolve_key(&file).is_some() && ctx.lsp.refuses_remote_root(&root);
+                    (Vec::new(), false, lsp_remote)
+                }
             }
         } else {
-            (Vec::new(), false)
+            (Vec::new(), false, false)
         };
         if ctx.cancel.is_cancelled() {
             return;
@@ -3227,6 +3236,7 @@ fn spawn_outline_fetch(
             key,
             rows,
             lsp_busy,
+            lsp_remote,
         }) {
             tracing::debug!(target: "thegn::lsp", %error, "outline result delivery failed");
         }
@@ -3253,12 +3263,17 @@ fn spawn_refs_fetch(
         let mut rows = Vec::new();
         let mut server = false;
         let mut overloaded = false;
+        let mut remote = false;
         if let Some(key) = ctx.lsp.resolve_key(&file) {
             let client = match ctx.lsp.client_with_cancel(&root, &key, Some(&ctx.cancel)) {
                 Ok(client) => Some(client),
                 Err(thegn_svc::lsp::LspError::Cancelled) => return,
                 Err(thegn_svc::lsp::LspError::Overloaded) => {
                     overloaded = true;
+                    None
+                }
+                Err(thegn_svc::lsp::LspError::RemoteWorktree) => {
+                    remote = true;
                     None
                 }
                 Err(_) => None,
@@ -3295,6 +3310,7 @@ fn spawn_refs_fetch(
             file,
             server,
             overloaded,
+            remote,
             rows,
         }) {
             tracing::debug!(target: "thegn::lsp", %error, "references result delivery failed");
@@ -3323,12 +3339,17 @@ fn spawn_hover_fetch(
         let mut signatures: Vec<String> = Vec::new();
         let mut actions: Vec<String> = Vec::new();
         let mut overloaded = false;
+        let mut remote = false;
         if let Some(key) = ctx.lsp.resolve_key(&file) {
             let client = match ctx.lsp.client_with_cancel(&root, &key, Some(&ctx.cancel)) {
                 Ok(client) => Some(client),
                 Err(thegn_svc::lsp::LspError::Cancelled) => return,
                 Err(thegn_svc::lsp::LspError::Overloaded) => {
                     overloaded = true;
+                    None
+                }
+                Err(thegn_svc::lsp::LspError::RemoteWorktree) => {
+                    remote = true;
                     None
                 }
                 Err(_) => None,
@@ -3368,6 +3389,8 @@ fn spawn_hover_fetch(
         }
         let result = if overloaded {
             HoverFetch::Busy
+        } else if remote {
+            HoverFetch::Remote
         } else {
             let popup =
                 crate::hover::HoverPopup::build(&label, hover_md.as_deref(), &signatures, &actions);
@@ -3390,17 +3413,19 @@ fn spawn_hover_fetch(
 /// no server answers, a **tree-sitter** language falls back to its entity parse,
 /// while a **registry-only** language (no grammar) shows its empty state rather
 /// than a wrong parse. All rows carry the (repo-relative) `file` as target.
+/// Returns `(rows, lsp_busy, lsp_remote)`; `None` when cancelled.
 fn outline_rows(
     lsp: &crate::lsp::LspInner,
     root: &std::path::Path,
     file: &str,
     text: &str,
     cancel: &thegn_svc::lsp::CancelToken,
-) -> Option<(Vec<crate::panel::SymbolRow>, bool)> {
+) -> Option<(Vec<crate::panel::SymbolRow>, bool, bool)> {
     if cancel.is_cancelled() {
         return None;
     }
     let mut lsp_busy = false;
+    let mut lsp_remote = false;
     // LSP tier: a registered server's document symbols.
     if let Some(key) = lsp.resolve_key(file) {
         let client = match lsp.client_with_cancel(root, &key, Some(cancel)) {
@@ -3408,6 +3433,10 @@ fn outline_rows(
             Err(thegn_svc::lsp::LspError::Cancelled) => return None,
             Err(thegn_svc::lsp::LspError::Overloaded) => {
                 lsp_busy = true;
+                None
+            }
+            Err(thegn_svc::lsp::LspError::RemoteWorktree) => {
+                lsp_remote = true;
                 None
             }
             Err(_) => None,
@@ -3428,7 +3457,7 @@ fn outline_rows(
                             depth: u16::from(s.container.is_some()),
                         })
                         .collect();
-                    return Some((rows, false));
+                    return Some((rows, false, false));
                 }
                 Err(thegn_svc::lsp::LspError::Cancelled) => return None,
                 Err(thegn_svc::lsp::LspError::Overloaded) => lsp_busy = true,
@@ -3455,7 +3484,7 @@ fn outline_rows(
             .collect(),
         None => Vec::new(),
     };
-    Some((rows, lsp_busy))
+    Some((rows, lsp_busy, lsp_remote))
 }
 
 /// How often the pipeline board re-reads the dispatch roster while it is the
@@ -9289,10 +9318,8 @@ async fn event_loop<T: Terminal>(
     let _lsp_bus_shutdown = crate::lsp::BusShutdown::new(lsp_diag_rx.clone());
     // Queue timestamps are collected only while perf diagnostics are enabled.
     lsp_diag_rx.set_timing(crate::perf::enabled());
-    // The worktree-root set the supervisor was last reconciled against.
-    let mut lsp_reconciled_roots: std::collections::HashSet<std::path::PathBuf> =
-        std::collections::HashSet::new();
-    // Bumped per root-set change; orders the off-loop reconcile tasks.
+    // Bumped per hydration; effective placement can change while root paths
+    // stay fixed, so reconciliation must re-read placement off-loop.
     let mut lsp_reconcile_epoch: u64 = 0;
     let mut lsp_config_epoch: u64 = 0;
     let mut lsp_evict_due = std::time::Instant::now();
@@ -15741,21 +15768,26 @@ async fn event_loop<T: Terminal>(
                 .collect();
             live_roots.insert(active_root.clone());
             retain_lsp_diagnostics_roots(&mut lsp_diags, live_roots.iter().cloned(), &active_root);
-            // Retire language servers whose worktree is gone: frees their
+            // Retire language servers whose worktree is gone or remote: frees their
             // registry slots and negative cache, and tears the subprocesses
-            // down. Only when the root set changed, and off-loop — the
+            // down. Recheck placement every hydration, off-loop — the
             // supervisor's client map can be held by a spawn in progress.
             // The active root is included even when it is the `current_dir()`
             // fallback (no local worktree path), so its server is not churned.
-            if live_roots != lsp_reconciled_roots {
-                lsp_reconciled_roots = live_roots.clone();
-                lsp_reconcile_epoch += 1;
-                let epoch = lsp_reconcile_epoch;
-                let lsp = lsp_supervisor.handle();
-                tokio::task::spawn_blocking(move || {
-                    let _ = lsp.reconcile_roots(epoch, live_roots); // best-effort: released-slot count is informational
-                });
-            }
+            lsp_reconcile_epoch += 1;
+            let epoch = lsp_reconcile_epoch;
+            let lsp = lsp_supervisor.handle();
+            tokio::task::spawn_blocking(move || {
+                let placements = live_roots
+                    .into_iter()
+                    .map(|root| {
+                        let off_host =
+                            matches!(crate::lsp::root_is_off_host(&root), Ok(true) | Err(_));
+                        (root, off_host)
+                    })
+                    .collect();
+                let _ = lsp.reconcile_placements(epoch, placements); // released-slot count is informational
+            });
             let now = std::time::Instant::now();
             if now >= lsp_evict_due {
                 lsp_evict_due = now + crate::lsp::LSP_EVICT_CHECK_EVERY;
@@ -18988,6 +19020,7 @@ async fn event_loop<T: Terminal>(
                     key,
                     rows,
                     lsp_busy,
+                    lsp_remote,
                 } => {
                     if outline_inflight.as_ref() == Some(&key) {
                         outline_inflight = None;
@@ -19003,6 +19036,9 @@ async fn event_loop<T: Terminal>(
                         if lsp_busy {
                             model.status =
                                 crate::panel::sections::symbols::lsp_busy_note("Outline");
+                        } else if lsp_remote {
+                            model.status =
+                                crate::panel::sections::symbols::lsp_remote_note("Outline");
                         }
                     }
                 }
@@ -19012,6 +19048,7 @@ async fn event_loop<T: Terminal>(
                     file,
                     server,
                     overloaded,
+                    remote,
                     rows,
                 } => {
                     let current_root = session
@@ -19028,6 +19065,7 @@ async fn event_loop<T: Terminal>(
                             server,
                             rows.len(),
                             overloaded,
+                            remote,
                         );
                         model.status = refs_note.clone();
                         refs_rows = rows;
@@ -19044,6 +19082,9 @@ async fn event_loop<T: Terminal>(
                 HoverFetch::Popup(popup) => hover_popup = Some(popup),
                 HoverFetch::Busy => {
                     model.status = crate::panel::sections::symbols::lsp_busy_note("Hover");
+                }
+                HoverFetch::Remote => {
+                    model.status = crate::panel::sections::symbols::lsp_remote_note("Hover");
                 }
             }
             dirty = true;

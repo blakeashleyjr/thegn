@@ -30,6 +30,7 @@ All notable changes to **thegn** are documented here. The format follows
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
 - README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
 - The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.
+- Remote and provider worktrees no longer start a local language server; Symbols and hover say "no language server for remote worktrees".
 
 ## [0.1.0-alpha.183] — 2026-12-19
 
