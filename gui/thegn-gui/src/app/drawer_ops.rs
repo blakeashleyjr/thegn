@@ -165,7 +165,7 @@ impl App {
     /// with the window tall enough to dock it, and the panes' zone in view.
     pub(super) fn drawer_docked(&self) -> bool {
         self.drawer_shown()
-            && crate::layout::drawer_fits(self.size.1 / self.scale.max(0.25))
+            && crate::layout::drawer_fits(self.usable_logical_h())
             && self.focus == Focus::Center
     }
 

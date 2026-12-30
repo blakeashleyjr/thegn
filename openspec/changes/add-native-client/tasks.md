@@ -393,6 +393,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
       safe-area insets remain under THE-2494.
       THE-4642 adds the Paste key and the Android system clipboard; the
       emulator check of both directions and the iOS clipboard are still open.
+      THE-4746 lays the Android client out inside the system bar, cutout and
+      soft keyboard insets; the API 36 emulator screenshot is still open.
 - [ ] 8.3 Adaptive layout: one zone at a time on narrow screens.
       THE-2544 verifies touch navigation between the terminal, sidebar and
       panel when the narrow layout shows one zone at a time.

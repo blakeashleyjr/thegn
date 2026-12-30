@@ -201,8 +201,8 @@ pub fn banner(status: &PaneStatus, conn: &ConnState, leave: &str) -> Option<Stri
 /// draws nothing.
 pub fn fullscreen(mut base: Layout, pane: PaneId) -> Layout {
     let w = base.window;
-    let none = Rect::new(0.0, 0.0, w.w, 0.0);
-    let dot = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let none = Rect::new(w.x, w.y, w.w, 0.0);
+    let dot = Rect::new(w.x, w.y, 0.0, 0.0);
     base.masthead = none;
     base.tabbar = none;
     base.center = none;
@@ -210,7 +210,7 @@ pub fn fullscreen(mut base: Layout, pane: PaneId) -> Layout {
     base.pin_panes.clear();
     base.drawer = None;
     base.bottom_band = none;
-    base.status = Rect::new(0.0, w.h, w.w, 0.0);
+    base.status = Rect::new(w.x, w.y + w.h, w.w, 0.0);
     base.sidebar = None;
     base.sidebar_edge = None;
     base.panel = None;

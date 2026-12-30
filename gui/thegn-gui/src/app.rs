@@ -32,7 +32,7 @@ use thegn_ui_core::session::{GroupId, TabId};
 use self::reqs::ReqKind;
 use crate::actions::{IN_BROWSER, UiAction, fuzzy, hints};
 use crate::hit::{self, Hit, PaneButton};
-use crate::layout::{self, Layout, LayoutInput, PaletteGeom, Splitter};
+use crate::layout::{self, Insets, Layout, LayoutInput, PaletteGeom, Splitter};
 use crate::model::{RowKey, RowKind, SidebarOpts, SidebarRow, build_sidebar_with, session_label};
 use crate::net::{ConnState, NetCmd, NetEvent, PaneStatus, PaneTerm, PanelData, ToolKind, Topic};
 use crate::surfaces::stale::Stale;
@@ -72,6 +72,8 @@ pub enum UiEvent {
         /// Height.
         height: u32,
     },
+    /// The window edges the platform covers (system bars, soft keyboard).
+    Insets(Insets),
     /// The window's scale factor.
     ScaleFactor(f32),
     /// The terminal cell size in physical px (from the font metrics).
@@ -614,6 +616,8 @@ pub struct App {
     pub focus: Focus,
     /// Window size (physical) and scale.
     pub size: (f32, f32),
+    /// Window edges the platform covers, physical px (zero on the desktop).
+    pub insets: Insets,
     /// Scale factor.
     pub scale: f32,
     /// Terminal cell size (physical px).
@@ -828,6 +832,7 @@ impl App {
             origin: None,
             focus: Focus::Sidebar,
             size: (1280.0, 800.0),
+            insets: Insets::default(),
             scale: 1.0,
             cell: (8.0, 17.0),
             panel: HashMap::new(),
@@ -985,6 +990,11 @@ impl App {
             && self.pair.is_none()
     }
 
+    /// The height the platform leaves free, logical px.
+    fn usable_logical_h(&self) -> f32 {
+        layout::safe_area(self.size, self.insets).h / self.scale.max(0.25)
+    }
+
     /// What the layout depends on, for the current state.
     fn layout_input(&self) -> LayoutInput {
         // A fullscreen-zoomed pane takes the window: the side zones step away.
@@ -1000,6 +1010,7 @@ impl App {
             } else {
                 0.0
             },
+            insets: self.insets,
         }
     }
 
@@ -1033,9 +1044,9 @@ impl App {
         // input (so the columns end above it), then carved out of the band.
         // A one-zone narrow window shows it with the panes only.
         let mut input = self.layout_input();
-        let drawer_h = layout::drawer_logical_h(self.size.1 / self.scale.max(0.25));
+        let drawer_h = layout::drawer_logical_h(self.usable_logical_h());
         let drawer = self.drawer_shown()
-            && layout::drawer_fits(self.size.1 / self.scale.max(0.25))
+            && layout::drawer_fits(self.usable_logical_h())
             && (!layout::is_narrow(&input) || selected == layout::NarrowZone::Center);
         if drawer {
             input.bottom_band += drawer_h;
@@ -1594,6 +1605,12 @@ impl App {
                 let s = (width as f32, height as f32);
                 if s != self.size {
                     self.size = s;
+                    self.geometry();
+                }
+            }
+            UiEvent::Insets(insets) => {
+                if insets != self.insets {
+                    self.insets = insets;
                     self.geometry();
                 }
             }
@@ -3910,7 +3927,8 @@ impl App {
                 return;
             }
             Some(Drag::Sidebar) => {
-                let w = (x / self.scale).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX);
+                let left = layout::safe_area(self.size, self.insets).x;
+                let w = ((x - left) / self.scale).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX);
                 if w != self.sidebar_w {
                     self.sidebar_w = w;
                     self.geometry();
@@ -3918,8 +3936,9 @@ impl App {
                 return;
             }
             Some(Drag::Panel) => {
-                let w =
-                    ((self.size.0 - x) / self.scale).clamp(layout::PANEL_MIN, layout::PANEL_MAX);
+                let safe = layout::safe_area(self.size, self.insets);
+                let w = ((safe.x + safe.w - x) / self.scale)
+                    .clamp(layout::PANEL_MIN, layout::PANEL_MAX);
                 if w != self.panel_w {
                     self.panel_w = w;
                     self.geometry();

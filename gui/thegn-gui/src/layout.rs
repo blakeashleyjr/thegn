@@ -99,6 +99,34 @@ pub fn intersect(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, (r - x).max(0.0), (bt - y).max(0.0))
 }
 
+/// Window edges covered by the platform (status and navigation bars, a display
+/// cutout, the soft keyboard), physical px. Zero on the desktop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Insets {
+    /// Left edge.
+    pub left: f32,
+    /// Top edge.
+    pub top: f32,
+    /// Right edge.
+    pub right: f32,
+    /// Bottom edge.
+    pub bottom: f32,
+}
+
+/// The part of a window of `size` that `insets` leave uncovered. Whole-pixel
+/// edges, at least 1x1, and inside the window even when the insets claim more
+/// than there is.
+pub fn safe_area(size: (f32, f32), insets: Insets) -> Rect {
+    let axis = |len: f32, before: f32, after: f32| {
+        let len = len.max(1.0);
+        let start = before.max(0.0).ceil().min((len - 1.0).floor());
+        (start, (len - start - after.max(0.0).ceil()).max(1.0))
+    };
+    let (x, w) = axis(size.0, insets.left, insets.right);
+    let (y, h) = axis(size.1, insets.top, insets.bottom);
+    Rect::new(x, y, w, h)
+}
+
 /// What the layout depends on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutInput {
@@ -115,6 +143,8 @@ pub struct LayoutInput {
     /// A band (logical px) kept free above the status bar for a control row
     /// (the touch keys): the columns are laid out above it, never under it.
     pub bottom_band: f32,
+    /// Window edges covered by the platform: every zone stays clear of them.
+    pub insets: Insets,
 }
 
 /// Main content zone selected when the shared layout collapses for a narrow
@@ -199,7 +229,8 @@ pub struct TabGeom {
 pub struct Layout {
     /// Scale factor used.
     pub scale: f32,
-    /// Whole window.
+    /// The usable window: all of it, less [`LayoutInput::insets`]. Dialogs,
+    /// menus and toasts are placed inside it too.
     pub window: Rect,
     /// Top bar.
     pub masthead: Rect,
@@ -267,10 +298,11 @@ pub fn compute_with_pins(
     strip_ratio: f32,
 ) -> Layout {
     let s = input.scale.max(0.25);
-    let (w, h) = (input.size.0.max(1.0), input.size.1.max(1.0));
+    let window = safe_area(input.size, input.insets);
+    let (w, h) = (window.w, window.h);
     let mh = snap(MASTHEAD_H * s).min(h);
     let sh = snap(STATUS_H * s).min((h - mh).max(0.0));
-    let body_y = mh;
+    let body_y = window.y + mh;
     // The reserved band (the touch key row) spans the window above the
     // status bar: every column above it is that much shorter.
     let band = snap(input.bottom_band.max(0.0) * s).min((h - mh - sh).max(0.0));
@@ -300,11 +332,11 @@ pub fn compute_with_pins(
     }
     let edge = snap(EDGE_HIT * s);
     let half_edge = (edge / 2.0).floor();
-    let sidebar = (sw > 0.0).then(|| Rect::new(0.0, body_y, sw, body_h));
+    let sidebar = (sw > 0.0).then(|| Rect::new(window.x, body_y, sw, body_h));
     let sidebar_edge = sidebar.map(|r| Rect::new(r.x + r.w - half_edge, r.y, edge, r.h));
-    let panel = (pw > 0.0).then(|| Rect::new(w - pw, body_y, pw, body_h));
+    let panel = (pw > 0.0).then(|| Rect::new(window.x + w - pw, body_y, pw, body_h));
     let panel_edge = panel.map(|r| Rect::new(r.x - half_edge, r.y, edge, r.h));
-    let main_x = sw;
+    let main_x = window.x + sw;
     let main_w = (w - sw - pw).max(0.0);
     let th = snap(TABBAR_H * s).min(body_h);
     let tabbar = Rect::new(main_x, body_y, main_w, th);
@@ -323,7 +355,7 @@ pub fn compute_with_pins(
         center_all.w,
         (center_all.h - strip_h).max(0.0),
     );
-    let bottom_band = Rect::new(0.0, body_y + body_h, w, band);
+    let bottom_band = Rect::new(window.x, body_y + body_h, w, band);
 
     let new_w = snap(NEW_TAB_W * s);
     let avail = (main_w - new_w).max(0.0);
@@ -355,10 +387,15 @@ pub fn compute_with_pins(
     );
 
     let bh = snap(size::CONTROL_H * s);
-    let by = snap((mh - bh) / 2.0);
+    let by = window.y + snap((mh - bh) / 2.0);
     let pw_chip = snap(MAST_PALETTE_W * s);
     let bw = snap(MAST_BUTTON_W * s);
-    let mast_palette = Rect::new(w - snap(space::LG * s) - pw_chip, by, pw_chip, bh);
+    let mast_palette = Rect::new(
+        window.x + w - snap(space::LG * s) - pw_chip,
+        by,
+        pw_chip,
+        bh,
+    );
     let mast_panel = Rect::new(mast_palette.x - snap(space::SM * s) - bw, by, bw, bh);
     let mast_sidebar = Rect::new(mast_panel.x - snap(space::XS * s) - bw, by, bw, bh);
     // The TUI button is the first masthead item shed: it needs a window wide
@@ -394,8 +431,8 @@ pub fn compute_with_pins(
     });
     Layout {
         scale: s,
-        window: Rect::new(0.0, 0.0, w, h),
-        masthead: Rect::new(0.0, 0.0, w, mh),
+        window,
+        masthead: Rect::new(window.x, window.y, w, mh),
         sidebar,
         sidebar_edge,
         tabbar,
@@ -406,7 +443,7 @@ pub fn compute_with_pins(
         drawer: None,
         panel,
         panel_edge,
-        status: Rect::new(0.0, h - sh, w, sh),
+        status: Rect::new(window.x, window.y + h - sh, w, sh),
         panes,
         splitters,
         tabs,
@@ -435,7 +472,7 @@ pub fn is_narrow(input: &LayoutInput) -> bool {
     let need = CENTER_MIN
         + input.sidebar.map_or(0.0, |_| SIDEBAR_MIN)
         + input.panel.map_or(0.0, |_| PANEL_MIN);
-    input.size.0.max(1.0) < need * input.scale.max(0.25)
+    safe_area(input.size, input.insets).w < need * input.scale.max(0.25)
 }
 
 /// Compute the configured multi-zone layout at normal widths, and a
@@ -510,7 +547,7 @@ pub fn compute_adaptive_with_pins(
 
     let body_y = layout.masthead.y + layout.masthead.h;
     let body_h = (layout.status.y - body_y - layout.bottom_band.h).max(0.0);
-    let body = Rect::new(0.0, body_y, layout.window.w, body_h);
+    let body = Rect::new(layout.window.x, body_y, layout.window.w, body_h);
     layout.tabbar = Rect::default();
     layout.center = Rect::default();
     layout.panes.clear();
@@ -975,14 +1012,21 @@ pub fn palette(window: Rect, s: f32, n: usize) -> PaletteGeom {
         .min(window.w - space::XXXL * s)
         .max(0.0)
         .round();
-    let x = ((window.w - w) / 2.0).round();
+    let x = window.x + ((window.w - w) / 2.0).round();
     let (y, ih, rh, pad) = palette_metrics(window, s);
     let fit = palette_fit(window, y, ih, rh, pad);
     // A window too short for even one row shows none (the input row alone).
     let rows_room = ((window.h - y - ih - 2.0 * pad) / rh).floor() >= 1.0;
     let shown = if rows_room { n.min(fit) } else { 0 };
     let items = (0..shown)
-        .map(|i| Rect::new(x + pad, y + ih + pad + i as f32 * rh, w - 2.0 * pad, rh))
+        .map(|i| {
+            Rect::new(
+                x + pad,
+                window.y + y + ih + pad + i as f32 * rh,
+                w - 2.0 * pad,
+                rh,
+            )
+        })
         .collect();
     let body = if shown == 0 && rows_room {
         rh
@@ -990,6 +1034,7 @@ pub fn palette(window: Rect, s: f32, n: usize) -> PaletteGeom {
         shown as f32 * rh
     };
     let h = (ih + 2.0 * pad + body).min((window.h - y).max(0.0));
+    let y = window.y + y;
     PaletteGeom {
         panel: Rect::new(x, y, w, h),
         input: Rect::new(x, y, w, ih),
@@ -1098,7 +1143,150 @@ mod tests {
             panel: Some(PANEL_DEFAULT),
             tabs: 2,
             bottom_band: 0.0,
+            insets: Insets::default(),
         }
+    }
+
+    /// Every rect of `l`, by name.
+    fn rects(l: &Layout) -> Vec<(String, Rect)> {
+        let mut v: Vec<(String, Rect)> = [
+            ("masthead", l.masthead),
+            ("tabbar", l.tabbar),
+            ("center", l.center),
+            ("bottom band", l.bottom_band),
+            ("status", l.status),
+            ("new tab", l.new_tab),
+            ("palette chip", l.mast_palette),
+            ("sidebar toggle", l.mast_sidebar),
+            ("panel toggle", l.mast_panel),
+            ("tui button", l.mast_tui),
+            ("terminal button", l.mast_terminal),
+        ]
+        .map(|(n, r)| (n.to_owned(), r))
+        .into();
+        let zones = [
+            ("sidebar", l.sidebar),
+            ("sidebar edge", l.sidebar_edge),
+            ("panel", l.panel),
+            ("panel edge", l.panel_edge),
+            ("pin strip", l.pin_strip),
+        ];
+        v.extend(
+            zones
+                .into_iter()
+                .filter_map(|(n, r)| Some((n.to_owned(), r?))),
+        );
+        for p in l.all_panes() {
+            v.push((format!("pane {}", p.id), p.outer));
+            v.push((format!("pane {} content", p.id), p.content));
+            v.push((format!("pane {} chip", p.id), p.mode));
+            for b in p.buttons {
+                v.push((format!("pane {} button", p.id), b));
+            }
+        }
+        for t in &l.tabs {
+            v.push(("tab".into(), t.rect));
+            v.push(("tab close".into(), t.close));
+        }
+        for sp in &l.splitters {
+            v.push(("splitter".into(), sp.hit));
+            v.push(("splitter line".into(), sp.line));
+        }
+        v
+    }
+
+    fn split() -> CenterTree {
+        CenterTree::Split {
+            dir: Dir::Row,
+            children: [1, 2]
+                .map(|id| Branch {
+                    weight: 1.0,
+                    child: CenterTree::Leaf(id),
+                })
+                .into(),
+        }
+    }
+
+    /// A window with insets is laid out exactly as a window of the size they
+    /// leave, moved clear of them.
+    #[test]
+    fn insets_keep_every_zone_inside_the_safe_area() {
+        let insets = Insets {
+            left: 30.0,
+            top: 63.0,
+            right: 20.0,
+            bottom: 840.0,
+        };
+        for (w, h, scale) in [(1080.0, 2400.0, 2.625), (2400.0, 1880.0, 1.0)] {
+            for zone in [NarrowZone::Center, NarrowZone::Sidebar, NarrowZone::Panel] {
+                let full = LayoutInput {
+                    scale,
+                    bottom_band: 148.0,
+                    insets,
+                    ..input(w, h)
+                };
+                let small = LayoutInput {
+                    size: (w - 50.0, h - 903.0),
+                    insets: Insets::default(),
+                    ..full
+                };
+                let of = |i: &LayoutInput| {
+                    let tree = split();
+                    let mut l =
+                        compute_adaptive_with_pins(i, Some(&tree), zone, &[3, 4], true, 0.24);
+                    l.dock_drawer(9, 100.0);
+                    l
+                };
+                let (l, reference) = (of(&full), of(&small));
+                let safe = Rect::new(30.0, 63.0, w - 50.0, h - 903.0);
+                assert_eq!(l.window, safe);
+                let (got, want) = (rects(&l), rects(&reference));
+                assert_eq!(got.len(), want.len());
+                for ((name, r), (_, q)) in got.iter().zip(&want) {
+                    // A zone this window does not show has no place to compare.
+                    if r.w == 0.0 && r.h == 0.0 {
+                        assert_eq!((q.w, q.h), (0.0, 0.0), "{name}");
+                        continue;
+                    }
+                    assert_eq!(
+                        *r,
+                        Rect::new(q.x + 30.0, q.y + 63.0, q.w, q.h),
+                        "{name} in {w}x{h}, {zone:?}"
+                    );
+                    assert!(
+                        r.is_empty() || intersect(*r, safe) == *r,
+                        "{name} {r:?} leaves {safe:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The desktop: with zero insets the layout starts at the window's corner
+    /// and fills all of it.
+    #[test]
+    fn zero_insets_use_the_whole_window() {
+        for size in [(1280.0, 800.0), (400.0, 700.0), (1003.5, 640.5), (0.0, 0.0)] {
+            let whole = Rect::new(0.0, 0.0, f32::max(size.0, 1.0), f32::max(size.1, 1.0));
+            assert_eq!(safe_area(size, Insets::default()), whole);
+        }
+        let l = compute(&input(1600.0, 900.0), Some(&split()));
+        assert_eq!(l.masthead, Rect::new(0.0, 0.0, 1600.0, MASTHEAD_H));
+        assert_eq!(l.status, Rect::new(0.0, 900.0 - STATUS_H, 1600.0, STATUS_H));
+        assert_eq!(l.sidebar.map(|r| r.x), Some(0.0));
+        assert_eq!(l.panel.map(|r| r.x + r.w), Some(1600.0));
+    }
+
+    #[test]
+    fn insets_larger_than_the_window_leave_a_pixel_inside_it() {
+        let insets = Insets {
+            top: 500.0,
+            bottom: 900.0,
+            left: 12.4,
+            right: -3.0,
+        };
+        let r = safe_area((300.0, 400.0), insets);
+        assert_eq!(r, Rect::new(13.0, 399.0, 287.0, 1.0));
     }
 
     #[test]
@@ -1595,6 +1783,7 @@ mod tests {
                         panel: Some(PANEL_DEFAULT),
                         tabs: 1,
                         bottom_band: 0.0,
+                        insets: Insets::default(),
                     },
                     None,
                 );

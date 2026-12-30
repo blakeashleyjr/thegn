@@ -94,14 +94,14 @@ impl Zone for Tooltip {
         let win = cx.layout.window;
         let gap = p.sp(space::XS);
         let below = anchor.y + anchor.h + gap;
-        let y = if below + h <= win.h {
+        let y = if below + h <= win.y + win.h {
             below
         } else {
-            (anchor.y - gap - h).max(0.0)
+            (anchor.y - gap - h).max(win.y)
         };
         let x = (anchor.x + (anchor.w - w) / 2.0)
             .round()
-            .clamp(pad, (win.w - w - pad).max(pad));
+            .clamp(win.x + pad, win.x + (win.w - w - pad).max(pad));
         let r = Rect::new(x, y.round(), w, h);
         p.shadow(r, radius::SM, Elevation::E2);
         let hair = p.hair();

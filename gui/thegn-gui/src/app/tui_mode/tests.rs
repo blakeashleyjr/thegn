@@ -324,6 +324,27 @@ fn the_banner_speaks_only_while_something_needs_saying() {
 }
 
 #[test]
+fn fullscreen_stays_clear_of_the_system_bars() {
+    let input = LayoutInput {
+        size: (1080.0, 2400.0),
+        scale: 2.625,
+        sidebar: None,
+        panel: None,
+        tabs: 1,
+        bottom_band: 0.0,
+        insets: layout::Insets {
+            top: 63.0,
+            bottom: 840.0,
+            ..Default::default()
+        },
+    };
+    let l = fullscreen(layout::compute(&input, None), 7);
+    let safe = thegn_gfx::Rect::new(0.0, 63.0, 1080.0, 1497.0);
+    assert_eq!(l.panes[0].content, safe);
+    assert_eq!((l.masthead.y, l.status.y), (63.0, 1560.0));
+}
+
+#[test]
 fn fullscreen_gives_the_pane_the_whole_window_and_draws_no_chrome() {
     let input = LayoutInput {
         size: (1280.0, 800.0),
@@ -332,6 +353,7 @@ fn fullscreen_gives_the_pane_the_whole_window_and_draws_no_chrome() {
         panel: Some(300.0),
         tabs: 2,
         bottom_band: 0.0,
+        insets: layout::Insets::default(),
     };
     let base = layout::compute(&input, None);
     assert!(
