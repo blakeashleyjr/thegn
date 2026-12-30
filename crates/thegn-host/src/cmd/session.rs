@@ -6037,7 +6037,12 @@ mod unwrap_ratchet_tests {
         // Baseline counts before THE-3002: service 13, dispatch 4, forge native 2.
         // The invariant-only sites retained in these modules remain explicit ceilings.
         let cases = [
-            ("daemon/service.rs", include_str!("../daemon/service.rs"), 6),
+            ("daemon/service.rs", include_str!("../daemon/service.rs"), 5),
+            (
+                "daemon/service/worktrees.rs",
+                include_str!("../daemon/service/worktrees.rs"),
+                1,
+            ),
             (
                 "daemon/service/issues.rs",
                 include_str!("../daemon/service/issues.rs"),

@@ -172,6 +172,9 @@ crates/thegn-host/src/daemon/fork.rs
 crates/thegn-host/src/daemon/pipeline_reaper.rs
 crates/thegn-host/src/daemon/mod.rs
 crates/thegn-host/src/daemon/service.rs
+# THE-4491 moved these existing ignored-result pins out of daemon/service.rs;
+# this adds no ignored-result debt.
+crates/thegn-host/src/daemon/service/worktrees.rs
 # The DaemonService tests, moved out of daemon/service.rs (THE-4482).
 crates/thegn-host/src/daemon/service_tests/events_tests.rs
 crates/thegn-host/src/daemon/service_tests/lifecycle_tests.rs

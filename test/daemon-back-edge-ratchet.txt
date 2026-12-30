@@ -87,6 +87,7 @@ crates/thegn-host/src/daemon/service.rs
 # no new edge.
 crates/thegn-host/src/daemon/service/dispatch.rs
 crates/thegn-host/src/daemon/service/issues.rs
+crates/thegn-host/src/daemon/service/worktrees.rs
 crates/thegn-host/src/daemon/session.rs
 crates/thegn-host/src/daemon/share_service.rs
 crates/thegn-host/src/daemon/share_service_tests.rs
