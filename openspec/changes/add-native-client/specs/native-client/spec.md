@@ -384,6 +384,30 @@ Expired typed input MUST be reported as discarded, and input whose application
 cannot be confirmed MUST be reported as ambiguous. Mutations marked `by-key`
 may be retried only when the daemon advertises `idempotency.v1`, using one key
 for that logical operation; unkeyed mutations MUST NOT be retried.
+On the native TCP, local IPC and Iroh transports, a refused WebSocket upgrade
+MUST be reported with the daemon's status, stable error code and message, as an
+ordinary call is. Reading its body MUST be bounded in size and by the connect
+deadline, and an incomplete body MUST NOT supply a stable error code. The
+browser WebSocket API hides the refused response, so the browser transport
+reports a connect failure instead.
+
+#### Scenario: A revoked token opens a stream
+
+- **WHEN** the daemon refuses an event or view socket with `unauthorized` over
+  the native TCP, local IPC or Iroh transport
+- **THEN** the client reports the token as rejected and stops retrying
+
+#### Scenario: A token awaiting approval opens the event stream
+
+- **WHEN** the daemon refuses the event socket with `pending_approval` over the
+  native TCP, local IPC or Iroh transport
+- **THEN** the client shows that it is waiting for approval and keeps retrying
+
+#### Scenario: A refused upgrade has an unusable body
+
+- **WHEN** the body of an upgrade refused over the native TCP, local IPC or Iroh
+  transport is oversized, stalled, cut short or not JSON
+- **THEN** the client still reports the HTTP status, without a stable error code
 
 #### Scenario: A phone returns from the background
 

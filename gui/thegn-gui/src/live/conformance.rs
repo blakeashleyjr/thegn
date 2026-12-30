@@ -97,6 +97,11 @@ struct State {
     /// Hold every attach after the first for this long before accepting it
     /// (a daemon that is slow to come back).
     attach_delay: Duration,
+    /// Socket routes whose upgrade the daemon refuses, with the HTTP answer.
+    /// It goes through the native transport, so the client parses it itself.
+    upgrade_refusals: HashMap<&'static str, (u16, serde_json::Value)>,
+    /// Upgrades refused that way, by route.
+    refused_upgrades: HashMap<String, u32>,
     /// The pinned isolation profile the scripted daemon reports.
     sandbox_profile: Option<String>,
 }
@@ -601,6 +606,43 @@ impl WsConnection for MockWs {
     }
 }
 
+/// Open `path` with the native transport against a peer that answers the
+/// upgrade with `status` and `body`: the error is the one the client library
+/// builds from the wire, never one written by hand here.
+async fn refused_upgrade(
+    path: String,
+    status: u16,
+    body: serde_json::Value,
+) -> Result<Box<dyn WsConnection>, ClientError> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let body = body.to_string();
+    let answer = format!(
+        "HTTP/1.1 {status} Refused\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let endpoint = thegn_client::Endpoint::Tcp {
+        addr: "127.0.0.1:9".into(),
+        token: "tgc1_abc".into(),
+    };
+    let transport =
+        thegn_client::platform::NativeTransport::new(endpoint).with_in_process_dialer(move || {
+            let answer = answer.clone();
+            Box::pin(async move {
+                let (client, mut daemon) = tokio::io::duplex(4096);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        assert_ne!(daemon.read_buf(&mut request).await.unwrap(), 0);
+                    }
+                    daemon.write_all(answer.as_bytes()).await.unwrap();
+                });
+                Ok(client)
+            })
+        });
+    transport.websocket(path).await
+}
+
 struct Scripted(Daemon);
 
 impl Transport for Scripted {
@@ -640,28 +682,29 @@ impl Transport for Scripted {
                 && left > 0
             {
                 st.views_busy = Some((status, left - 1));
-                return Box::pin(async move {
-                    // Status 0 stands for the upgraded socket's text-frame
-                    // refusal, which the library reports as `Refused`.
-                    Err(if status == 0 {
-                        ClientError::Refused("at the stream limit".into())
-                    } else {
-                        ClientError::Http {
-                            status,
-                            code: (status == 429).then(|| "rate_limited".to_owned()),
-                            message: "too many streams".into(),
-                        }
-                    })
-                });
+                // Status 0 stands for the upgraded socket's text-frame
+                // refusal, which the library reports as `Refused`.
+                if status == 0 {
+                    return Box::pin(async {
+                        Err(ClientError::Refused("at the stream limit".into()))
+                    });
+                }
+                let body =
+                    serde_json::json!({ "error": "too many streams", "code": "rate_limited" });
+                return Box::pin(refused_upgrade(path, status, body));
             }
             if st.views_refused {
-                return Box::pin(async {
-                    Err(ClientError::Http {
-                        status: 404,
-                        code: None,
-                        message: "no such route".into(),
-                    })
-                });
+                let body = serde_json::Value::String("no such route".into());
+                return Box::pin(refused_upgrade(path, 404, body));
+            }
+        }
+        {
+            let mut st = self.0.0.lock().unwrap();
+            if let Some((status, body)) = st.upgrade_refusals.get(route(&path)).cloned() {
+                *st.refused_upgrades
+                    .entry(route(&path).to_owned())
+                    .or_default() += 1;
+                return Box::pin(refused_upgrade(path, status, body));
             }
         }
         // A daemon slow to take a reconnect back: the first attach is prompt.
