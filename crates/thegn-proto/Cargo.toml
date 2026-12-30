@@ -19,8 +19,12 @@ description = "thegn wire protocol and control-plane model, shared by every fron
 workspace = true
 
 [dependencies]
+# `control_invite`: QR base64url and relay-URL validation; both are pure Rust
+# and wasm-clean.
+base64 = "0.23"
 schemars = "1.2"
 serde.workspace = true
 serde_json.workspace = true
 # `theme::agent_glyph` keeps only single-cell first characters (main's fix).
 unicode-width.workspace = true
+url.workspace = true

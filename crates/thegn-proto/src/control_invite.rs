@@ -1,6 +1,7 @@
 //! Versioned wire format for direct Iroh control invitations.
 //!
-//! This format lives in core until M-CORE-1 moves it to `thegn-proto` (D-10).
+//! Owned by `thegn-proto` so clients parse invitations without `thegn-core`
+//! (M-CORE-1, D-10). `thegn_core::control_invite` re-exports this module.
 
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
@@ -12,6 +13,10 @@ use url::Url;
 pub const INVITATION_VERSION: u64 = 2;
 pub const MAX_INVITATION_BYTES: usize = 4 * 1024;
 pub const QR_PREFIX: &str = "thegn-invite:";
+/// QUIC ALPN for the Iroh control plane. The daemon's listener
+/// (`thegn_svc::control::iroh`), the daemon-side client
+/// (`thegn_svc::control::client`) and `thegn-client` all re-export this.
+pub const CONTROL_ALPN: &[u8] = b"thegn/control/v1";
 
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Invitation {

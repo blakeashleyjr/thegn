@@ -27,7 +27,7 @@ use super::http::{ControlState, router};
 use super::promotion::IrohPromotion;
 use crate::ipc::{IpcConnectInfo, PeerIdentity};
 
-pub const CONTROL_ALPN: &[u8] = b"thegn/control/v1";
+pub use thegn_core::control_invite::CONTROL_ALPN;
 /// The fixed `Host` our own clients send over Iroh, where there is no DNS name.
 const NATIVE_HOST: &str = "thegn-iroh";
 const MAX_DIRECT_CONNECTIONS: usize = 32;
@@ -311,7 +311,7 @@ async fn serve_with_header_timeout(
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            (io, info) = listener.accept() => {
+            (io, info) = axum::serve::Listener::accept(&mut listener) => {
                 connections.spawn(serve_connection(io, info, app.clone(), header_read_timeout));
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -784,6 +784,15 @@ mod tests {
     use axum::serve::Listener;
     use std::future::Future;
     use tokio::io::AsyncWriteExt;
+
+    /// The listener, the daemon-side client and the invitation module name one
+    /// ALPN; a drifted copy would make every Iroh dial fail its handshake.
+    #[test]
+    fn control_alpn_constants_are_one_value() {
+        assert_eq!(CONTROL_ALPN, b"thegn/control/v1");
+        assert_eq!(CONTROL_ALPN, crate::control::client::IROH_CONTROL_ALPN);
+        assert_eq!(CONTROL_ALPN, thegn_core::control_invite::CONTROL_ALPN);
+    }
 
     /// After the accept task is gone (endpoint closed), `accept` must park
     /// rather than spin a timer: count how often the future is polled across

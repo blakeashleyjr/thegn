@@ -43,7 +43,7 @@ use super::{
 /// Heartbeats older than this mark a daemon row stale for discovery.
 pub const DAEMON_HEARTBEAT_TTL_MS: i64 = 60_000;
 #[cfg(feature = "iroh")]
-pub const IROH_CONTROL_ALPN: &[u8] = b"thegn/control/v1";
+pub use thegn_core::control_invite::CONTROL_ALPN as IROH_CONTROL_ALPN;
 
 /// A permanent failure while validating the control WebSocket greeting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3470,7 +3470,7 @@ async fn iroh_control_stream(
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
-        // Scope the copies so they release `send` before it is finished below.
+        // Scoped so the copies release `send` before it is finished below.
         {
             let upstream = tokio::io::copy(&mut client_read, &mut send);
             let downstream = tokio::io::copy(&mut recv, &mut client_write);

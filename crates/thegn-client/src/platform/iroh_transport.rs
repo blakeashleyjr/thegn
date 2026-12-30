@@ -34,8 +34,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use iroh::TransportAddr;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use thegn_proto::stream_class::{StreamClass, woke_between};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::native::{
     BoxIo, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RESPONSE, DEFAULT_REQUEST_TIMEOUT, exchange_over,
@@ -48,7 +48,7 @@ use crate::transport::{BoxFuture, HttpRequest, HttpResponse, Transport, WsConnec
 use crate::transport::{WsIncoming, WsOutgoing};
 
 /// The ALPN of the host's control endpoint (`thegn_svc::control::iroh`).
-pub const IROH_CONTROL_ALPN: &[u8] = b"thegn/control/v1";
+pub use thegn_proto::control_invite::CONTROL_ALPN as IROH_CONTROL_ALPN;
 
 /// The `Host` header (and WebSocket URL authority) sent over Iroh. The peer is
 /// named by its endpoint id, not a host name, so this is a fixed label.
@@ -470,9 +470,8 @@ impl IrohTransport {
         // bound the TCP transport uses.
         Ok(Box::new(IrohWs {
             inner: ws_connection(ws, true),
-            connection: used_connection.ok_or_else(|| {
-                ClientError::Connect("Iroh WebSocket has no connection".into())
-            })?,
+            connection: used_connection
+                .ok_or_else(|| ClientError::Connect("Iroh WebSocket has no connection".into()))?,
             session: self.session.clone(),
         }))
     }
@@ -506,9 +505,11 @@ impl Transport for IrohTransport {
 
 impl Drop for IrohTransport {
     fn drop(&mut self) {
-        let session = self.session.try_lock().ok().and_then(|mut session| {
-            Some((session.connection.take(), session.endpoint.take()))
-        });
+        let session = self
+            .session
+            .try_lock()
+            .ok()
+            .and_then(|mut session| Some((session.connection.take(), session.endpoint.take())));
         let Some((connection, endpoint)) = session else {
             return;
         };
@@ -1151,11 +1152,18 @@ mod tests {
                                 }
                             }
                             let text = String::from_utf8_lossy(&head);
-                            let key = text.lines().find_map(|line| {
-                                line.strip_prefix("Sec-WebSocket-Key: ")
-                                    .or_else(|| line.strip_prefix("sec-websocket-key: "))
-                            }).unwrap_or("").trim();
-                            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                            let key = text
+                                .lines()
+                                .find_map(|line| {
+                                    line.strip_prefix("Sec-WebSocket-Key: ")
+                                        .or_else(|| line.strip_prefix("sec-websocket-key: "))
+                                })
+                                .unwrap_or("")
+                                .trim();
+                            let accept =
+                                tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                    key.as_bytes(),
+                                );
                             let response = format!(
                                 "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                             );
