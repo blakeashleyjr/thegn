@@ -2230,6 +2230,14 @@ message instead of installing.
 - **THEN** a confirmation modal names the host and the runtime before any
   install runs, and declining fails provisioning with the decline recorded
 
+#### Scenario: A Mac without a runtime gets the Mac commands
+
+- **WHEN** a probe reports macOS and no container runtime, and
+  `install_runtime` is `"auto"` or `"ask"`
+- **THEN** thegn asks for no consent and installs nothing, and provisioning
+  fails with a message that gives the commands
+  `brew install podman && podman machine init && podman machine start`
+
 #### Scenario: A consent ask lapses with its provisioning attempt
 
 - **WHEN** the provisioning attempt that asked for install consent finishes

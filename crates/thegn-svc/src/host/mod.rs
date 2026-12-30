@@ -2646,6 +2646,26 @@ exit 9
     }
 
     #[test]
+    fn every_package_manager_the_probe_reports_is_parsed() {
+        let managers = PROBE_SCRIPT
+            .lines()
+            .find_map(|l| l.strip_prefix("for pm in ")?.strip_suffix("; do"))
+            .expect("probe script lists package managers");
+        assert!(managers.split_whitespace().any(|pm| pm == "brew"));
+        for pm in managers.split_whitespace() {
+            let caps =
+                HostCaps::parse_probe(&format!("ARCH=x86_64\nOS=linux\nPKGMGR={pm}\n")).unwrap();
+            assert!(caps.package_manager.is_some(), "parser drops PKGMGR={pm}");
+            // The install script must have a branch for each one that claims it.
+            assert_eq!(
+                caps.can_install_runtime,
+                INSTALL_PODMAN_SCRIPT.contains(&format!("command -v {pm} ")),
+                "{pm}"
+            );
+        }
+    }
+
+    #[test]
     fn headroom_script_contract_matches_core_parser_on_this_machine() {
         // Runs LOCALLY: keeps HEADROOM_SCRIPT and the core parser in lockstep.
         let mut r = OciRunner::new(Placement::Local);

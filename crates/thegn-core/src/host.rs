@@ -236,6 +236,37 @@ pub enum EgressMode {
     None,
 }
 
+/// A package manager the probe recognised on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageManager {
+    Apt,
+    Dnf,
+    Apk,
+    Pacman,
+    /// Recognised, but the runtime install step has no brew branch.
+    Brew,
+}
+
+impl PackageManager {
+    /// Parse the probe's `PKGMGR` value; `none` and unknown names are `None`.
+    pub fn parse(s: &str) -> Option<PackageManager> {
+        match s {
+            "apt" => Some(PackageManager::Apt),
+            "dnf" => Some(PackageManager::Dnf),
+            "apk" => Some(PackageManager::Apk),
+            "pacman" => Some(PackageManager::Pacman),
+            "brew" => Some(PackageManager::Brew),
+            _ => None,
+        }
+    }
+
+    /// Whether the runtime install step can install podman with it.
+    pub fn can_install_runtime(self) -> bool {
+        !matches!(self, PackageManager::Brew)
+    }
+}
+
 /// Everything the single-shot probe learns about a host. Serialized into the
 /// `hosts.caps_json` column; parsed from the probe script's KEY=VALUE output by
 /// [`HostCaps::parse_probe`].
@@ -247,7 +278,11 @@ pub struct HostCaps {
     pub runtime: Option<RuntimeInfo>,
     pub delivery: BTreeSet<DeliveryCap>,
     pub egress: EgressMode,
-    /// A supported package manager was found, so a consented install is possible.
+    /// The package manager found on the host, when recognised.
+    #[serde(default)]
+    pub package_manager: Option<PackageManager>,
+    /// The package manager can install a runtime, so a consented install is
+    /// possible. `brew` is recognised but does not qualify.
     pub can_install_runtime: bool,
     /// Free bytes on the container-storage partition, when probed.
     pub disk_free_bytes: Option<u64>,
@@ -308,7 +343,7 @@ impl HostCaps {
     /// PODMAN_ROOTLESS=1      # 1 when the probe user isn't running rootful
     /// PODMAN_SOCKET=/run/user/1000/podman/podman.sock
     /// DOCKER=24.0.5          # when present (podman wins when both)
-    /// PKGMGR=apt             # apt|dnf|apk|pacman|none
+    /// PKGMGR=apt             # apt|dnf|apk|pacman|brew|none
     /// SKOPEO=1  RSYNC=1  NIX=1
     /// DISK_FREE=123456789    # bytes free on the storage partition
     /// EGRESS=full            # full|restricted|none (default full)
@@ -385,15 +420,16 @@ impl HostCaps {
                 delivery.insert(DeliveryCap::RemoteBuild);
             }
         }
-        let can_install_runtime = kv
-            .get("PKGMGR")
-            .is_some_and(|p| matches!(p.as_str(), "apt" | "dnf" | "apk" | "pacman"));
+        let package_manager = kv.get("PKGMGR").and_then(|p| PackageManager::parse(p));
+        let can_install_runtime =
+            package_manager.is_some_and(PackageManager::can_install_runtime);
         Ok(HostCaps {
             arch,
             os,
             runtime,
             delivery,
             egress,
+            package_manager,
             can_install_runtime,
             disk_free_bytes: kv.get("DISK_FREE").and_then(|v| v.parse().ok()),
             has_nix: truthy("NIX"),
@@ -418,6 +454,7 @@ impl HostCaps {
             }),
             delivery: BTreeSet::from([DeliveryCap::ProviderTemplate]),
             egress: EgressMode::Full,
+            package_manager: None,
             can_install_runtime: false,
             disk_free_bytes: None,
             has_nix: false,
@@ -710,11 +747,33 @@ mod tests {
         let docker =
             HostCaps::parse_probe("ARCH=aarch64\nOS=linux\nDOCKER=24.0.5\nPKGMGR=none\n").unwrap();
         assert_eq!(docker.runtime.as_ref().unwrap().kind, RuntimeKind::Docker);
+        assert_eq!(docker.package_manager, None);
         assert!(!docker.can_install_runtime);
 
         let bare = HostCaps::parse_probe("ARCH=x86_64\nOS=linux\nPKGMGR=dnf\n").unwrap();
         assert!(bare.runtime.is_none());
+        assert_eq!(bare.package_manager, Some(PackageManager::Dnf));
         assert!(bare.can_install_runtime, "dnf ⇒ installable");
+    }
+
+    #[test]
+    fn probe_parse_keeps_brew_without_claiming_an_install() {
+        let mac = HostCaps::parse_probe("ARCH=arm64\nOS=Darwin\nPKGMGR=brew\n").unwrap();
+        assert_eq!(mac.package_manager, Some(PackageManager::Brew));
+        assert!(
+            !mac.can_install_runtime,
+            "the install script has no brew branch"
+        );
+    }
+
+    #[test]
+    fn caps_stored_before_package_manager_still_load() {
+        let caps = HostCaps::parse_probe("ARCH=x86_64\nOS=linux\nPKGMGR=apt\n").unwrap();
+        let mut json = serde_json::to_value(&caps).unwrap();
+        json.as_object_mut().unwrap().remove("package_manager");
+        let old: HostCaps = serde_json::from_value(json).unwrap();
+        assert_eq!(old.package_manager, None);
+        assert!(old.can_install_runtime);
     }
 
     #[test]

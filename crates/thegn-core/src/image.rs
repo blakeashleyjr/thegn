@@ -526,6 +526,7 @@ mod tests {
             runtime: None,
             delivery: caps.iter().copied().collect::<BTreeSet<_>>(),
             egress: Default::default(),
+            package_manager: None,
             can_install_runtime: false,
             disk_free_bytes: None,
             has_nix: false,
