@@ -60,10 +60,19 @@ RT-48.
 `packaging/fly-server/fly.toml` SHALL declare no services or HTTP service and
 no public IP allocations, a 40 GB `/data` volume with `snapshot_retention = 14`,
 an always-restart policy, top-level HTTP checks over 6PN for `/health` and
-`/ready`, and the Fly secret as the first sealed-store key source. CI SHALL run
+`/ready`, and the Fly secret as the first sealed-store key source. The recipe
+SHALL enable exactly one remote listener, the Iroh listener in relay mode, and
+SHALL select the dev channel while relay mode is dev-channel only. The runbook
+SHALL document pairing a client over that listener. CI SHALL run
 `fly config validate` against the recipe.
 
 #### Scenario: Validate the Fly recipe
 
 - **WHEN** CI validates `packaging/fly-server/fly.toml`
 - **THEN** `fly config validate` accepts the recipe
+
+#### Scenario: Pair a client on another network
+
+- **WHEN** an operator follows the runbook against a machine with no public IPs
+- **THEN** `thegn pair direct me <name>` succeeds from a client on another
+  network through the relay
