@@ -17,6 +17,7 @@ pub mod control_dto;
 pub mod control_error;
 pub mod control_routes;
 pub mod control_wire;
+pub mod stream_class;
 pub mod open_fields;
 
 pub mod features;

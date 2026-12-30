@@ -12,15 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use iroh::endpoint::{Connection, RecvStream, RelayMode, SendStream};
+pub(super) use thegn_core::stream_class::StreamClass;
+use thegn_core::stream_class::woke_between;
 
 use super::client::{ControlBoundError, ControlPath, selected_control_path};
 use super::iroh::{CONTROL_ALPN, RelayPolicy};
-
-/// How far the wall clock may run ahead of the monotonic clock between two
-/// uses before the gap counts as a suspend. A monotonic clock stops while the
-/// machine sleeps and the wall clock does not, so a larger gap means that the
-/// peer has very likely timed the connection out.
-const WAKE_SLACK: Duration = Duration::from_secs(5);
 
 /// How long one dial may take. It stays below the bounds that callers put
 /// around a whole open (the 10 s default connect timeout, and the 8 s of one
@@ -29,29 +25,6 @@ const WAKE_SLACK: Duration = Duration::from_secs(5);
 /// up first cancels the dial, and `Dialing` still discards the endpoint.
 // mechanism: only orders the dial inside its callers' connect and recovery bounds
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// What a control stream carries, which decides its send priority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StreamClass {
-    /// One HTTP request and its reply.
-    Unary,
-    /// The event subscription WebSocket.
-    Events,
-    /// An interactive attach WebSocket: keystrokes must not queue behind a
-    /// large reply or an event burst.
-    Attach,
-}
-
-impl StreamClass {
-    /// The QUIC send priority; a higher value is sent first.
-    pub(super) const fn priority(self) -> i32 {
-        match self {
-            Self::Attach => 2,
-            Self::Unary => 1,
-            Self::Events => 0,
-        }
-    }
-}
 
 /// A snapshot of a client's Iroh session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,12 +44,6 @@ pub struct IrohSessionStats {
 struct ClockMark {
     monotonic: Instant,
     wall: SystemTime,
-}
-
-/// Whether the wall clock moved further than the monotonic clock by more than
-/// [`WAKE_SLACK`], which is how a resume from suspend looks to a process.
-fn woke_between(monotonic: Duration, wall: Duration) -> bool {
-    wall.saturating_sub(monotonic) > WAKE_SLACK
 }
 
 struct Live {

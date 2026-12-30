@@ -14,8 +14,10 @@
 - [ ] Integrate the RT-5 per-profile key store/session interface and prove a
       peer-bound bearer still works when the GUI recreates its transport from
       the same stored key.
-- [x] Apply C3 stream priority classes: control and views 10, events 0, attach
-      -10; C7 dynamic focus and budget policy remains out of scope.
+- [x] Apply C3 stream priority classes: attach > control and views > events
+      (shared table, THE-4364); C7 dynamic focus and budget policy remains out
+      of scope.
+- [x] Detect a resume from suspend and redial (THE-4364).
 - [x] Regress request deadline cleanup, stale connection replacement, and a
       timed-out WebSocket upgrade that must redial.
 - [x] Reset only the stream of a timed-out or failed exchange, and close the

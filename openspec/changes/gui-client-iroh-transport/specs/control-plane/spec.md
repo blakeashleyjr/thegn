@@ -14,8 +14,14 @@ carries credentials, and any custom or unknown address transport. The browser
 (wasm32) build SHALL NOT link the Iroh dependency.
 The transport SHALL require a caller-provided Iroh secret key and use it to
 bind its local endpoint, preserving client peer identity across transport
-recreation. It SHALL assign priority 10 to control requests and `/v1/views`
-streams, 0 to `/v1/events`, and -10 to attach streams. Request deadline
+recreation. It SHALL rank streams with the shared
+`thegn_proto::stream_class` table: attach streams above control requests and
+`/v1/views`, and those above `/v1/events`. It SHALL treat a wall-clock advance
+that exceeds the monotonic-clock advance by more than five seconds between
+uses as a resume from suspend, and dial a fresh connection before the next
+stream instead of reusing the old one. While an Iroh WebSocket is established,
+it SHALL check for a resume at least once per second, close the stale connection,
+and report the WebSocket closed so the client can reconnect. Request deadline
 cleanup SHALL not wait beyond the deadline or invalidate a different
 connection that replaced the one used by the expired exchange. A request or
 WebSocket upgrade that times out or fails SHALL reset only its own stream. The
@@ -54,6 +60,21 @@ limit is in use SHALL NOT close the connection.
 
 - **WHEN** the host closes the transport's connection after its idle timeout
 - **THEN** the next request dials a new connection and succeeds
+
+#### Scenario: The machine resumes from suspend
+
+- **WHEN** the machine sleeps for more than five seconds and the GUI then
+  makes a request through the transport
+- **THEN** the transport closes the connection from before the suspend and
+  carries the request on a new one
+
+#### Scenario: An established WebSocket resumes after suspend
+
+- **WHEN** the machine sleeps for more than five seconds while a GUI WebSocket
+  is established
+- **THEN** the transport detects the resume within one second, closes the old
+  connection, and the next WebSocket upgrade dials a fresh connection without
+  an unrelated request
 
 #### Scenario: A relay address under a direct-only transport
 

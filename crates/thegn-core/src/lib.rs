@@ -488,6 +488,7 @@ pub mod store;
 pub mod submodule;
 pub mod syncstate;
 pub mod tailnet;
+pub use thegn_proto::stream_class;
 pub use thegn_proto::term_snapshot;
 pub use thegn_proto::termcaps;
 pub use thegn_proto::terminal_text;

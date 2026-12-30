@@ -11,6 +11,7 @@
 //! bearer token on every protected operation.
 
 use anyhow::{Context, Result};
+use axum::serve::Listener as _;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;

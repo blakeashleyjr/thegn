@@ -15,11 +15,12 @@
 //! the connection is closed only when a liveness probe on it then goes
 //! unanswered, so a restarted host is still reached soon after.
 //!
-//! Address lookup is never enabled: the endpoint id and its direct addresses
-//! (and, when allowed, the relay URL) come from the caller, normally from a
-//! pairing invitation. Every request carries the bearer token: the host
-//! never treats an Iroh peer as implicit admin. The one exception is [`pair`],
-//! which redeems an invitation's code before a token exists.
+//! A wake from suspend also redials on the next call. Address lookup is never
+//! enabled: the endpoint id and its direct addresses (and, when allowed, the
+//! relay URL) come from the caller, normally from a pairing invitation. Every
+//! request carries the bearer token: the host never treats an Iroh peer as
+//! implicit admin. The one exception is [`pair`], which redeems an invitation's
+//! code before a token exists.
 //!
 //! Requires a tokio runtime with the `net` and `time` drivers to be current
 //! when the futures are polled.
@@ -29,11 +30,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use iroh::TransportAddr;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use thegn_proto::stream_class::{StreamClass, woke_between};
 
 use super::native::{
     BoxIo, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_RESPONSE, DEFAULT_REQUEST_TIMEOUT, exchange_over,
@@ -43,6 +45,7 @@ use super::{PairedToken, check_bearer_token, pair_via};
 use crate::error::ClientError;
 use crate::invitation::{Invitation, endpoint_addr_for};
 use crate::transport::{BoxFuture, HttpRequest, HttpResponse, Transport, WsConnection};
+use crate::transport::{WsIncoming, WsOutgoing};
 
 /// The ALPN of the host's control endpoint (`thegn_svc::control::iroh`).
 pub const IROH_CONTROL_ALPN: &[u8] = b"thegn/control/v1";
@@ -78,7 +81,7 @@ pub struct IrohTransport {
     pub request_timeout: Duration,
     pub max_response: usize,
     probe_timeout: Duration,
-    session: tokio::sync::Mutex<Session>,
+    session: Arc<tokio::sync::Mutex<Session>>,
 }
 
 /// The local endpoint (bound once) and the current connection, if any.
@@ -86,6 +89,29 @@ pub struct IrohTransport {
 struct Session {
     endpoint: Option<iroh::Endpoint>,
     connection: Option<Connection>,
+    last_use: Option<ClockMark>,
+}
+
+/// The two clocks at the last use of the connection.
+#[derive(Debug, Clone, Copy)]
+struct ClockMark {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+/// Record a use in `last_use` and report whether the machine slept since the
+/// previous one.
+fn note_use(last_use: &mut Option<ClockMark>) -> bool {
+    let now = ClockMark {
+        monotonic: Instant::now(),
+        wall: SystemTime::now(),
+    };
+    last_use.replace(now).is_some_and(|previous| {
+        // A wall clock that went backwards is a clock step, not a wake.
+        now.wall
+            .duration_since(previous.wall)
+            .is_ok_and(|wall| woke_between(now.monotonic - previous.monotonic, wall))
+    })
 }
 
 /// One bidirectional stream as a byte stream. While `reset_on_drop` is set,
@@ -244,7 +270,7 @@ impl IrohTransport {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
             probe_timeout: PROBE_TIMEOUT,
-            session: tokio::sync::Mutex::new(Session::default()),
+            session: Arc::new(tokio::sync::Mutex::new(Session::default())),
         })
     }
 
@@ -279,10 +305,17 @@ impl IrohTransport {
             .map_err(|e| ClientError::Connect(format!("bind Iroh client endpoint: {e}")))
     }
 
-    /// The live connection, dialling one when there is none or the host
-    /// closed the last one.
+    /// The live connection, dialling one when there is none, the host closed
+    /// the last one, or the machine slept since its last use.
     async fn connection(&self) -> Result<Connection, ClientError> {
         let mut session = self.session.lock().await;
+        // Under the session lock, so a concurrent open cannot pick up the
+        // stale connection.
+        if note_use(&mut session.last_use)
+            && let Some(stale) = session.connection.take()
+        {
+            stale.close(0u32.into(), b"client resumed from suspend");
+        }
         if let Some(live) = session
             .connection
             .as_ref()
@@ -380,7 +413,9 @@ impl IrohTransport {
         req: HttpRequest,
         used_connection: &mut Option<Connection>,
     ) -> Result<HttpResponse, ClientError> {
-        let stream = self.open_stream(10, used_connection).await?;
+        let stream = self
+            .open_stream(StreamClass::Unary.priority(), used_connection)
+            .await?;
         let result = exchange_over(
             stream.io,
             &req,
@@ -397,7 +432,7 @@ impl IrohTransport {
 
     async fn open_ws(&self, path: String) -> Result<Box<dyn WsConnection>, ClientError> {
         let req = ws_request(IROH_HOST, &path, self.token.as_deref())?;
-        let priority = websocket_priority(&path);
+        let priority = StreamClass::for_websocket_path(&path).priority();
         let mut used_connection = None;
         let started = tokio::time::Instant::now();
         let handshake = async {
@@ -433,7 +468,13 @@ impl IrohTransport {
         // QUIC has its own idle timeout, but a host that stops answering
         // while the connection lingers is found by the same ping/read-idle
         // bound the TCP transport uses.
-        Ok(ws_connection(ws, true))
+        Ok(Box::new(IrohWs {
+            inner: ws_connection(ws, true),
+            connection: used_connection.ok_or_else(|| {
+                ClientError::Connect("Iroh WebSocket has no connection".into())
+            })?,
+            session: self.session.clone(),
+        }))
     }
 }
 
@@ -465,17 +506,77 @@ impl Transport for IrohTransport {
 
 impl Drop for IrohTransport {
     fn drop(&mut self) {
-        let session = std::mem::take(self.session.get_mut());
-        if let Some(connection) = session.connection {
+        let session = self.session.try_lock().ok().and_then(|mut session| {
+            Some((session.connection.take(), session.endpoint.take()))
+        });
+        let Some((connection, endpoint)) = session else {
+            return;
+        };
+        if let Some(connection) = connection {
             connection.close(0u32.into(), b"client closed");
         }
         // Closing the endpoint is async; hand it to the runtime when there is
         // one. Without a runtime the endpoint's own drop releases the socket.
-        if let Some(endpoint) = session.endpoint
+        if let Some(endpoint) = endpoint
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             runtime.spawn(async move { endpoint.close().await });
         }
+    }
+}
+
+struct IrohWs {
+    inner: Box<dyn WsConnection>,
+    connection: Connection,
+    session: Arc<tokio::sync::Mutex<Session>>,
+}
+
+impl WsConnection for IrohWs {
+    fn recv(&mut self) -> BoxFuture<'_, WsIncoming> {
+        Box::pin(async move {
+            loop {
+                tokio::select! {
+                    incoming = self.inner.recv() => return incoming,
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {
+                        let mut session = self.session.lock().await;
+                        if note_use(&mut session.last_use)
+                            && session.connection.as_ref().is_some_and(|cached| {
+                                cached.stable_id() == self.connection.stable_id()
+                            })
+                        {
+                            if let Some(stale) = session.connection.take() {
+                                stale.close(0u32.into(), b"client resumed from suspend");
+                            }
+                            return WsIncoming::Closed {
+                                clean: false,
+                                reason: "client resumed from suspend".into(),
+                            };
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn send(&mut self, msg: WsOutgoing) -> BoxFuture<'_, Result<(), ClientError>> {
+        Box::pin(async move {
+            let mut session = self.session.lock().await;
+            if note_use(&mut session.last_use)
+                && session
+                    .connection
+                    .as_ref()
+                    .is_some_and(|cached| cached.stable_id() == self.connection.stable_id())
+            {
+                if let Some(stale) = session.connection.take() {
+                    stale.close(0u32.into(), b"client resumed from suspend");
+                }
+                return Err(ClientError::Transport(
+                    "client resumed from suspend; reconnect the WebSocket".into(),
+                ));
+            }
+            drop(session);
+            self.inner.send(msg).await
+        })
     }
 }
 
@@ -552,16 +653,6 @@ fn check_address(addr: &iroh::EndpointAddr, relay: IrohRelay) -> Result<(), Clie
         });
     }
     Ok(())
-}
-
-fn websocket_priority(path: &str) -> i32 {
-    if path.starts_with("/v1/views") {
-        10
-    } else if path.starts_with("/v1/events") {
-        0
-    } else {
-        -10
-    }
 }
 
 #[cfg(test)]
@@ -667,11 +758,23 @@ mod tests {
     }
 
     #[test]
-    fn websocket_paths_select_the_c3_priority_classes() {
-        assert_eq!(websocket_priority("/v1/views"), 10);
-        assert_eq!(websocket_priority("/v1/views?topics=workspaces"), 10);
-        assert_eq!(websocket_priority("/v1/events"), 0);
-        assert_eq!(websocket_priority("/v1/attach/pane-1"), -10);
+    fn stream_priorities_rank_attach_over_unary_over_events() {
+        let priority = |path| StreamClass::for_websocket_path(path).priority();
+        let unary = StreamClass::Unary.priority();
+        // The path the client really attaches on, not a hand-written one.
+        let attach = crate::stream::StreamTarget::Attach {
+            session: "pane-1".into(),
+            client_id: "gui".into(),
+            kind: crate::AttachKind::Interactive,
+            rows: 24,
+            cols: 80,
+        }
+        .path(true);
+        assert!(priority(&attach) > unary, "{attach}");
+        assert!(unary > priority("/v1/events"));
+        assert!(unary > priority("/v1/events?caps=x"));
+        assert_eq!(priority("/v1/views"), unary);
+        assert_eq!(priority("/v1/views?caps=x"), unary);
     }
 
     /// A host that answers every stream with `200 {}` and records each QUIC
@@ -795,6 +898,40 @@ mod tests {
         first.close(0u32.into(), b"idle control connection");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(host.connections.lock().unwrap().len(), 2);
+
+        drop(t);
+        host.task.abort();
+        host.endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_resume_from_suspend_dials_a_fresh_connection() {
+        let host = host().await;
+        let addr = thegn_svc::control::iroh::direct_address(&host.endpoint).unwrap();
+        let t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(t.request(get()).await.unwrap().status, 200);
+        }
+        assert_eq!(host.connections.lock().unwrap().len(), 1);
+
+        // Advance wall time without advancing monotonic time, as on resume.
+        let stale = {
+            let mut session = t.session.lock().await;
+            session.last_use.as_mut().unwrap().wall += Duration::from_secs(60);
+            session.connection.clone().unwrap()
+        };
+        assert!(stale.close_reason().is_none());
+        assert_eq!(t.request(get()).await.unwrap().status, 200);
+        assert_eq!(
+            host.connections.lock().unwrap().len(),
+            2,
+            "a resume must not reuse the connection from before the suspend"
+        );
+        assert!(stale.close_reason().is_some());
+
+        // The wake is consumed: the fresh connection is shared again.
         assert_eq!(t.request(get()).await.unwrap().status, 200);
         assert_eq!(host.connections.lock().unwrap().len(), 2);
 
@@ -982,6 +1119,67 @@ mod tests {
             .await
             .expect("an unanswered probe closes the connection");
         assert!(t.websocket("/v1/views".into()).await.is_ok());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        task.abort();
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_established_websocket_detects_resume_and_reconnects() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let endpoint = thegn_svc::control::iroh::bind_direct(secret).await.unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (ep, accepted_count) = (endpoint.clone(), accepted.clone());
+        let task = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                accepted_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                        tokio::spawn(async move {
+                            let mut head = Vec::new();
+                            let mut buf = [0u8; 1024];
+                            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match recv.read(&mut buf).await {
+                                    Ok(Some(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
+                                    _ => return,
+                                }
+                            }
+                            let text = String::from_utf8_lossy(&head);
+                            let key = text.lines().find_map(|line| {
+                                line.strip_prefix("Sec-WebSocket-Key: ")
+                                    .or_else(|| line.strip_prefix("sec-websocket-key: "))
+                            }).unwrap_or("").trim();
+                            let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                            let response = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            if send.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        let addr = thegn_svc::control::iroh::direct_address(&endpoint).unwrap();
+        let t = IrohTransport::new(addr, "tgc1_secret", IrohRelay::Disabled, key()).unwrap();
+        let mut ws = t.websocket("/v1/views".into()).await.unwrap();
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        t.session.lock().await.last_use.as_mut().unwrap().wall += Duration::from_secs(60);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), ws.recv()).await.unwrap(),
+            WsIncoming::Closed { reason, .. } if reason.contains("resumed from suspend")
+        ));
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let _replacement = t.websocket("/v1/views".into()).await.unwrap();
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
         task.abort();
         endpoint.close().await;

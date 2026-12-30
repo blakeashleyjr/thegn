@@ -31,6 +31,7 @@ All notable changes to **thegn** are documented here. The format follows
 - The Windows build compiles again. A command that leaves a background process holding its input open no longer blocks thegn until that process exits.
 - A slow cloud worker provider no longer stops the daemon from starting. Until its workers are recovered, commands that act on them ask you to retry.
 - The server image now takes ownership of a fresh, root-owned `/data` volume before it drops to uid 1000, so a first `fly deploy` onto a new volume can write its state.
+- The GUI client's Iroh transport now sends keystrokes ahead of requests and events (it had attach streams at the lowest priority), and redials after the machine resumes from suspend.
 - README's home-manager release-package recipe now evaluates: `thegn-release` is a `flake = false` input on the gnu archive and `package` calls `inputs.thegn.legacyPackages.<system>.releasePackage inputs.thegn-release` (THE-4136).
 - The automation lane meter and lane admission use one occupancy rule: finished, parked and exited rows no longer hold a slot. `thegn lead status` and the Lead footer also show lanes started by other launchers.
 - `--profile` commands no longer open the default profile's state database for credential audit rows. Shell completion, stdio bridges, read-only verbs and commands that use no credential no longer open the state database for auditing at all.
