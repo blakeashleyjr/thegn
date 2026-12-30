@@ -209,8 +209,8 @@ pub fn is_provisioned_locally_read_only(id: &str) -> bool {
 pub fn clear_provisioned(id: &str) {
     let checkpoints = auto_checkpoints_dir();
     if checkpoints.is_dir()
-        && let Err(error) = thegn_core::fsperm::open_private_dir(&checkpoints)
-            .and_then(|dir| dir.remove_file(id))
+        && let Err(error) =
+            thegn_core::fsperm::open_private_dir(&checkpoints).and_then(|dir| dir.remove_file(id))
     {
         tracing::debug!(target: "thegn::provider", %id, %error, "could not clear the automatic checkpoint record");
     }

@@ -689,7 +689,13 @@ fi"#
                 let outcome = on_close_with(&mut sprite, "tg-a", "/tmp/work").unwrap();
                 assert_eq!(outcome, Outcome::Created(id.into()));
             }
-            for hidden in ["/tmp", "/run/a", " /tmp/a ", "/nix/store/a", "/home/../tmp/a"] {
+            for hidden in [
+                "/tmp",
+                "/run/a",
+                " /tmp/a ",
+                "/nix/store/a",
+                "/home/../tmp/a",
+            ] {
                 assert!(!sweep_covers(hidden), "{hidden}");
             }
             for covered in ["", "/workspace", "/home/sprite/tmp", "/tmpfiles"] {
