@@ -127,7 +127,11 @@ def self_test() -> int:
         ),
         ("empty", filter_for([], members), ALWAYS),
         # THE-4732: a fold must never narrow away the control wire snapshot.
-        ("control_schema_always_runs", "control_schema" in filter_for([], members), True),
+        (
+            "control_schema_always_runs",
+            "binary(/plugin_api_wire|control_schema/)" in filter_for([], members),
+            True,
+        ),
         (
             "metadata_mapping",
             members_from_metadata(metadata, Path("/fake/repo")),
