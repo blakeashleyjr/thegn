@@ -6039,6 +6039,11 @@ mod unwrap_ratchet_tests {
         let cases = [
             ("daemon/service.rs", include_str!("../daemon/service.rs"), 6),
             (
+                "daemon/service/issues.rs",
+                include_str!("../daemon/service/issues.rs"),
+                0,
+            ),
+            (
                 "daemon/service/dispatch.rs",
                 include_str!("../daemon/service/dispatch.rs"),
                 0,
