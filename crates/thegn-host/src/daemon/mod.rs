@@ -1578,6 +1578,50 @@ fn relay_policy_from_config(
     }
 }
 
+/// Serve the Iroh control listener until shutdown. If it stops before that, log
+/// it and set `stopped`, which fails `/ready`. It is not rebound.
+#[cfg(feature = "iroh")]
+async fn run_iroh_listener(
+    endpoint: iroh::Endpoint,
+    state: thegn_svc::control::http::ControlState,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let shutdown = state.shutdown.clone();
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {}
+        result = thegn_svc::control::iroh::serve(endpoint, state) => {
+            if let Err(error) = result {
+                stopped.store(true, std::sync::atomic::Ordering::Release);
+                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
+            }
+        }
+    }
+}
+
+/// The `/ready` daemon check: every control listener is up and the daemon
+/// admits sessions.
+fn daemon_check(
+    shutting_down: bool,
+    control_serving: bool,
+    iroh_stopped: bool,
+    accepting: bool,
+) -> health::Check {
+    if shutting_down {
+        return health::Check::failed("serve is shutting down");
+    }
+    if !control_serving {
+        return health::Check::failed("control listeners are still starting");
+    }
+    if iroh_stopped {
+        return health::Check::failed("Iroh control listener stopped; restart serve");
+    }
+    if !accepting {
+        return health::Check::failed("daemon is not accepting sessions");
+    }
+    health::Check::ready()
+}
+
 /// The `/ready` reason while no configured relay is connected. It names each
 /// custom relay by host and port only: the health listener is unauthenticated,
 /// and config validation already refuses URLs that carry credentials.
@@ -2395,6 +2439,8 @@ async fn run(
         // The health listener starts before the control listeners, so `/ready`
         // stays 503 until the end of startup sets this.
         let control_serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Set when the Iroh control listener ends outside shutdown.
+        let iroh_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Serve mode: one policy-controlled TCP listener for HTTP/WS/SSE,
         // with bearer tokens REQUIRED (never local_admin on TCP). Native transport
@@ -2498,17 +2544,15 @@ async fn run(
                     let svc = svc.clone();
                     let shutdown = shutdown.clone();
                     let control_serving = control_serving.clone();
+                    let iroh_stopped = iroh_stopped.clone();
                     health::probe(move || {
-                        if shutdown.is_cancelled() {
-                            return health::Check::failed("serve is shutting down");
-                        }
-                        if !control_serving.load(std::sync::atomic::Ordering::Acquire) {
-                            return health::Check::failed("control listeners are still starting");
-                        }
-                        if !svc.accepting.load(std::sync::atomic::Ordering::Acquire) {
-                            return health::Check::failed("daemon is not accepting sessions");
-                        }
-                        health::Check::ready()
+                        use std::sync::atomic::Ordering::Acquire;
+                        daemon_check(
+                            shutdown.is_cancelled(),
+                            control_serving.load(Acquire),
+                            iroh_stopped.load(Acquire),
+                            svc.accepting.load(Acquire),
+                        )
                     })
                 };
                 let health_listener = tokio::net::TcpListener::bind(health_bind)
@@ -2592,17 +2636,11 @@ async fn run(
                     }
                     Err(error) => return Err(error),
                 }
-                let shutdown_direct = shutdown.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = shutdown_direct.cancelled_owned() => {}
-                        result = control_iroh::serve(endpoint, direct_state) => {
-                            if let Err(error) = result {
-                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
-                            }
-                        }
-                    }
-                });
+                tokio::spawn(run_iroh_listener(
+                    endpoint,
+                    direct_state,
+                    iroh_stopped.clone(),
+                ));
             }
             let shutdown_tcp = shutdown.clone();
             tokio::spawn(async move {
@@ -3964,6 +4002,153 @@ mod tests {
         let error =
             super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");
         assert!(error.to_string().contains("relay_urls"), "{error}");
+    }
+
+    #[cfg(feature = "iroh")]
+    #[derive(Clone, Default)]
+    struct WarnLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "iroh")]
+    impl std::io::Write for WarnLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run the Iroh listener on `endpoint` until `stop` ends it. Returns the
+    /// `/ready` answers from before and after, and everything logged at WARN.
+    /// The relay check is fixed to ready, so only the listener can fail them.
+    #[cfg(feature = "iroh")]
+    async fn ready_around_iroh_stop(
+        endpoint: iroh::Endpoint,
+        stop: impl AsyncFnOnce(iroh::Endpoint, tokio_util::sync::CancellationToken),
+    ) -> ([(u16, serde_json::Value); 2], String) {
+        use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+        use tower::ServiceExt as _;
+
+        async fn ready(app: &axum::Router) -> (u16, serde_json::Value) {
+            let request = axum::http::Request::get("/ready")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&body).unwrap())
+        }
+
+        let log = WarnLog::default();
+        let writer = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let (svc, _events) =
+            super::service::tests::service_with_config(0, thegn_core::config::Config::default());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let state = thegn_svc::control::http::ControlState {
+            api: Arc::new(svc),
+            store: Arc::new(std::sync::Mutex::new(Db::open_memory().unwrap())),
+            shutdown: shutdown.clone(),
+            local_admin: false,
+            daemon_euid: None,
+            require_approval: false,
+            server_label: "test".into(),
+            cors_origins: Vec::new(),
+            event_streams: Default::default(),
+            input_idempotency: Default::default(),
+            lead_listener: false,
+            lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
+        };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let app = super::health::router(super::health::HealthState::new(
+            super::health::probe(super::health::Check::ready),
+            super::health::probe({
+                let stopped = stopped.clone();
+                let shutdown = shutdown.clone();
+                move || {
+                    super::daemon_check(shutdown.is_cancelled(), true, stopped.load(Acquire), true)
+                }
+            }),
+            super::health::probe(super::health::Check::ready),
+        ));
+        let listener = tokio::spawn(super::run_iroh_listener(endpoint.clone(), state, stopped));
+        // Let the listener reach its accept loop first.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let before = ready(&app).await;
+        stop(endpoint, shutdown).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), listener)
+            .await
+            .expect("the listener task ends")
+            .unwrap();
+        let after = ready(&app).await;
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        ([before, after], log)
+    }
+
+    /// THE-5403: a listener whose endpoint closed is logged and fails `/ready`,
+    /// in direct mode and in relay mode.
+    #[cfg(feature = "iroh")]
+    #[tokio::test]
+    async fn ready_fails_after_the_iroh_listener_stops_in_direct_and_relay_modes() {
+        use thegn_svc::control::iroh::{RelayPolicy, bind_control};
+
+        // Holds the port without ever accepting, so no relay is contacted.
+        let dead_relay = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let relay_url = format!("https://{}", dead_relay.local_addr().unwrap());
+        for (secret, policy) in [
+            (51, RelayPolicy::Disabled),
+            (52, RelayPolicy::Custom(vec![relay_url.parse().unwrap()])),
+        ] {
+            let endpoint = bind_control([secret; 32], &policy).await.unwrap();
+            let ([before, after], log) =
+                ready_around_iroh_stop(endpoint, async |endpoint, _| endpoint.close().await).await;
+            assert_eq!(before.0, 200, "{policy:?}: {}", before.1);
+            assert_eq!(after.0, 503, "{policy:?}: {}", after.1);
+            assert_eq!(
+                after.1["checks"]["daemon"]["reason"],
+                "Iroh control listener stopped; restart serve",
+                "{policy:?}"
+            );
+            assert_eq!(
+                log.matches("Iroh control listener exited").count(),
+                1,
+                "{policy:?}: {log}"
+            );
+        }
+    }
+
+    #[cfg(feature = "iroh")]
+    #[tokio::test]
+    async fn normal_shutdown_logs_no_iroh_listener_warning() {
+        use thegn_svc::control::iroh::{RelayPolicy, bind_control};
+
+        let endpoint = bind_control([53; 32], &RelayPolicy::Disabled)
+            .await
+            .unwrap();
+        let ([before, after], log) =
+            ready_around_iroh_stop(endpoint, async |endpoint, shutdown| {
+                shutdown.cancel();
+                endpoint.close().await;
+            })
+            .await;
+        assert_eq!(before.0, 200, "{}", before.1);
+        assert_eq!(
+            after.1["checks"]["daemon"]["reason"],
+            "serve is shutting down"
+        );
+        assert!(!log.contains("Iroh control listener exited"), "{log}");
     }
 
     #[cfg(feature = "iroh")]

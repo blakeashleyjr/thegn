@@ -562,7 +562,8 @@ isolated from the control API, browser bundle, and pairing routes, so it
 cannot expose privileged routes or credentials. `/health` is liveness;
 `/ready` returns HTTP 503 unless the state database answers, the control
 listeners have started, the daemon is accepting sessions, and any configured
-Iroh relay is connected. While no relay is connected, the response names each
+Iroh relay is connected. It also returns 503 if the Iroh control listener stops
+while serve is running; serve does not reopen it, so restart serve. While no relay is connected, the response names each
 custom relay's host and port. Bind it only on a private interface.
 
 `thegn pair list` shows every pairing, its device kind (`phone`, or `-` for

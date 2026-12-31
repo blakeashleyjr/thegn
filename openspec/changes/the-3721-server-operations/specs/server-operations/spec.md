@@ -14,7 +14,8 @@ stop on the serve shutdown token.
 
 `GET /health` SHALL report liveness. `GET /ready` SHALL return HTTP 503 unless
 the state database answers a query, the control listeners have finished
-starting, the daemon is accepting sessions and not shutting down, and every
+starting, the Iroh control listener (when enabled, in direct or relay mode) has
+not stopped, the daemon is accepting sessions and not shutting down, and every
 configured Iroh relay is connected; an unconfigured or disabled relay is not a
 readiness failure. The probe listener SHALL never grant access to privileged
 control handlers or pairing credentials.
@@ -43,6 +44,16 @@ control handlers or pairing credentials.
   for example while the Iroh identity is being read
 - **THEN** `/health` returns HTTP 200 and `/ready` returns HTTP 503 with the
   daemon marked not ready
+
+#### Scenario: Not ready after the Iroh control listener stops
+
+- **WHEN** the Iroh endpoint closes while serve is not shutting down, in direct
+  or relay mode
+- **THEN** serve logs a warning, `/health` returns HTTP 200 and `/ready` returns
+  HTTP 503 with the daemon marked not ready and a reason naming the listener
+- **AND** serve does not rebind the listener
+- **WHEN** serve shuts down normally
+- **THEN** no stopped-listener warning is logged
 
 ### Requirement: Host-neutral server operating contract
 

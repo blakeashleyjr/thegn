@@ -11,7 +11,6 @@
 //! bearer token on every protected operation.
 
 use anyhow::{Context, Result};
-use axum::serve::Listener as _;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -272,6 +271,10 @@ pub(super) fn assemble_control_address(
 
 /// Start a control listener on an already-bound Iroh endpoint. State is
 /// defensively forced to token-only even if the caller passed a local state.
+///
+/// Runs until the endpoint closes: that is an error, unless `state.shutdown`
+/// is already cancelled. It does not watch `state.shutdown` itself, so the
+/// caller drops this future to stop a listener whose endpoint is still open.
 pub async fn serve(endpoint: iroh::Endpoint, state: ControlState) -> Result<()> {
     serve_with_header_timeout(
         endpoint,
@@ -290,8 +293,7 @@ async fn serve_with_header_timeout(
     idle_timeout: Duration,
     preauth_timeout: Duration,
 ) -> Result<()> {
-    use axum::serve::Listener as _;
-
+    let shutdown = state.shutdown.clone();
     state.local_admin = false;
     state.daemon_euid = None;
     // `serve` hands over a copy of the TCP listener's state, whose Host policy
@@ -311,12 +313,18 @@ async fn serve_with_header_timeout(
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            (io, info) = axum::serve::Listener::accept(&mut listener) => {
+            stream = listener.next_stream() => {
+                let Some((io, info)) = stream else { break };
                 connections.spawn(serve_connection(io, info, app.clone(), header_read_timeout));
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+    anyhow::ensure!(
+        shutdown.is_cancelled(),
+        "the Iroh endpoint closed; the control listener accepts no more connections"
+    );
+    Ok(())
 }
 
 async fn serve_connection(
@@ -682,6 +690,12 @@ impl IrohControlListener {
         });
         Self { rx, accept_task }
     }
+
+    /// The next control stream, or `None` once the endpoint is closed: the
+    /// accept task then ends and drops every sender.
+    async fn next_stream(&mut self) -> Option<(QuicControlIo, IpcConnectInfo)> {
+        self.rx.recv().await
+    }
 }
 
 impl Drop for IrohControlListener {
@@ -751,13 +765,12 @@ impl axum::serve::Listener for IrohControlListener {
     type Addr = IpcConnectInfo;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.rx.recv().await {
+        match self.next_stream().await {
             Some(stream) => stream,
-            // The accept task ended (endpoint closed) and dropped every
-            // sender, so `recv` would return `None` immediately forever. Park
-            // instead of polling: Axum's `serve` has no "listener finished"
-            // signal, and a timer loop here woke the task 20x/s for the rest
-            // of the serve task's life.
+            // The endpoint closed, so `next_stream` would return `None`
+            // immediately forever. Park instead of polling: this trait has no
+            // "listener finished" signal, and a timer loop here woke the task
+            // 20x/s. `serve` calls `next_stream` itself, so it does end.
             None => std::future::pending().await,
         }
     }
@@ -823,6 +836,49 @@ mod tests {
             polls <= 2,
             "accept woke {polls} times after the endpoint closed"
         );
+    }
+
+    /// THE-5403: `serve` ends with an error when its endpoint closes, and
+    /// learns that from a wakeup: an idle listener is not polled on a timer.
+    #[tokio::test]
+    async fn serve_returns_an_error_when_the_endpoint_closes() {
+        let rig = super::super::tests::rig(false);
+        let endpoint = bind_direct([41; 32]).await.unwrap();
+        let mut server = std::pin::pin!(serve(endpoint.clone(), rig.state.clone()));
+        let mut polls = 0u32;
+        let idle = tokio::time::timeout(
+            Duration::from_millis(500),
+            std::future::poll_fn(|cx| {
+                polls += 1;
+                server.as_mut().poll(cx)
+            }),
+        )
+        .await;
+        assert!(idle.is_err(), "serve must run while the endpoint is open");
+        // One poll to park and one when the timeout fires.
+        assert!(polls <= 2, "an idle listener was polled {polls} times");
+
+        let ((), result) = tokio::join!(endpoint.close(), async {
+            tokio::time::timeout(WAIT, server)
+                .await
+                .expect("serve must return once the endpoint closes")
+        });
+        let error = result.expect_err("a closed endpoint outside shutdown is an error");
+        assert!(error.to_string().contains("endpoint closed"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn serve_returns_ok_when_the_endpoint_closes_during_shutdown() {
+        let rig = super::super::tests::rig(false);
+        let endpoint = bind_direct([42; 32]).await.unwrap();
+        let server = tokio::spawn(serve(endpoint.clone(), rig.state.clone()));
+        rig.state.shutdown.cancel();
+        endpoint.close().await;
+        tokio::time::timeout(WAIT, server)
+            .await
+            .expect("serve must return once the endpoint closes")
+            .unwrap()
+            .expect("closing the endpoint during shutdown is not an error");
     }
 
     #[tokio::test]
