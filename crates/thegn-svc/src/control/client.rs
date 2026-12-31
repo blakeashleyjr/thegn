@@ -267,6 +267,8 @@ pub struct ControlRequestError {
     message: String,
     code: Option<ControlErrorCode>,
     request_id: Option<String>,
+    retryable: bool,
+    retry_after_ms: Option<u64>,
 }
 
 impl ControlRequestError {
@@ -276,6 +278,8 @@ impl ControlRequestError {
             message: message.into(),
             code: None,
             request_id: None,
+            retryable: false,
+            retry_after_ms: None,
         }
     }
 
@@ -299,7 +303,18 @@ impl ControlRequestError {
             message: message.into(),
             code,
             request_id,
+            retryable: false,
+            retry_after_ms: None,
         }
+    }
+
+    /// Attach the server's retry guidance. Every constructor starts with "not
+    /// retryable, no delay".
+    #[must_use]
+    pub fn with_retry(mut self, retryable: bool, retry_after_ms: Option<u64>) -> Self {
+        self.retryable = retryable;
+        self.retry_after_ms = retry_after_ms;
+        self
     }
 
     pub fn status(&self) -> u16 {
@@ -323,6 +338,18 @@ impl ControlRequestError {
     /// The daemon's correlation id for an internal error, when supplied.
     pub fn request_id(&self) -> Option<&str> {
         self.request_id.as_deref()
+    }
+
+    /// Whether the server expects an unchanged retry to make progress. `false`
+    /// also when no retry guidance was supplied, as from an older server.
+    pub fn retryable(&self) -> bool {
+        self.retryable
+    }
+
+    /// The server's suggested delay before retrying, in milliseconds, when it
+    /// supplied one.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
     }
 }
 
@@ -375,7 +402,13 @@ fn request_error(status: u16, value: &Value) -> ControlRequestError {
         .get("request_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let retryable = value
+        .get("retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let retry_after_ms = value.get("retry_after_ms").and_then(Value::as_u64);
     ControlRequestError::with_code_and_request_id(status, message, code, request_id)
+        .with_retry(retryable, retry_after_ms)
 }
 
 fn check_status(status: u16, value: Value) -> Result<Value> {
@@ -6099,6 +6132,32 @@ mod tests {
         // A code a newer server added is "supplied but not understood", which
         // is different from no code at all.
         assert_eq!(future.code(), Some(ControlErrorCode::Unknown));
+    }
+
+    #[test]
+    fn rate_limited_envelope_keeps_retryable_and_the_delay() {
+        let limited = request_error(
+            429,
+            &serde_json::json!({
+                "error": "too many requests",
+                "code": "rate_limited",
+                "retryable": true,
+                "retry_after_ms": 1_500
+            }),
+        );
+        assert_eq!(limited.code(), Some(ControlErrorCode::RateLimited));
+        assert!(limited.retryable());
+        assert_eq!(limited.retry_after_ms(), Some(1_500));
+    }
+
+    #[test]
+    fn envelope_without_retry_fields_is_not_retryable_and_has_no_delay() {
+        let old = request_error(
+            429,
+            &serde_json::json!({ "error": "too many requests", "code": "rate_limited" }),
+        );
+        assert!(!old.retryable());
+        assert_eq!(old.retry_after_ms(), None);
     }
 
     #[test]
