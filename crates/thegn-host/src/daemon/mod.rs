@@ -3031,12 +3031,16 @@ fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
 /// grace period is up. It skips the tick that fires at startup, which a UI
 /// launching alongside covers with its own launch sweep.
 ///
+/// It also arms the state-database maintenance that the disk scan below runs:
+/// with no UI there is no first frame to arm it (THE-5375).
+///
 /// Cadences need a restart; everything a pass reads follows a config reload
 /// (THE-4109): each pass reads `view_config::current`.
 async fn server_maintenance(
     svc: Arc<DaemonService>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
+    crate::db_maintain::arm();
     let cfg = view_config::current(&svc);
     let mut tick = tokio::time::interval(cfg.lifecycle.reaper_interval());
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3050,6 +3054,10 @@ async fn server_maintenance(
     disk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // `select!` picks a ready branch at random; start no pass once cancelled.
+        if shutdown.is_cancelled() {
+            return;
+        }
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tick.tick() => {
@@ -3416,6 +3424,55 @@ pub(crate) fn automation_live_sessions(
 
 #[cfg(test)]
 mod tests {
+    /// THE-5375: a server with no UI must maintain its own database.
+    #[tokio::test]
+    async fn server_maintenance_arms_a_pass_that_applies_row_retention() {
+        use thegn_core::store::NotificationStore as _;
+
+        // Taken before the environment lock, in the order `db_maintain` tests use.
+        let armed = crate::db_maintain::ProcessArmForTest::lock();
+        let state = crate::daemon::support::IsolatedState::new();
+        armed.disarm();
+        let db = thegn_core::db::Db::open().expect("isolated database");
+        let old = db.put_notification("fixture", "old", "old", "").unwrap();
+        let fresh = db
+            .put_notification("fixture", "fresh", "fresh", "")
+            .unwrap();
+        db.mark_notification_read(old).unwrap();
+        db.mark_notification_read(fresh).unwrap();
+        rusqlite::Connection::open(db.file_path().unwrap())
+            .unwrap()
+            .execute(
+                "UPDATE notifications SET created_at_ms=1 WHERE id=?1",
+                [old],
+            )
+            .unwrap();
+        let svc = super::DaemonService::new_in_process(crate::daemon::in_process::InProcessSeed {
+            config: std::sync::Arc::new(thegn_core::config::Config::default()),
+            db: std::sync::Arc::new(std::sync::Mutex::new(
+                thegn_core::db::Db::open_memory().unwrap(),
+            )),
+            socket: state.root().join("ctl").join("c.sock"),
+            profile_root: state.root().join("profile"),
+        });
+
+        assert_eq!(armed.instant_ms(), None);
+        // Already cancelled: the task starts, arms, and runs no scan.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        shutdown.cancel();
+        super::server_maintenance(svc, shutdown).await;
+        let start = armed
+            .instant_ms()
+            .expect("server maintenance arms the pass");
+
+        assert!(!armed.run_round_at(&db, start + 119_999));
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 2);
+        assert!(armed.run_round_at(&db, start + 120_000));
+        let left = db.get_all_notifications(10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, fresh);
+    }
+
     #[cfg(unix)]
     #[test]
     fn startup_rejects_non_utf8_socket_override_before_registration() {

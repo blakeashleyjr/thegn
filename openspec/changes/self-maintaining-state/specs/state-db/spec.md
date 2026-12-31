@@ -4,7 +4,7 @@
 
 ### Requirement: Single versioned SQLite store
 
-The state database SHALL maintain itself. A UI process (never the daemon) SHALL run a maintenance pass at most every 10 minutes, the first at least 120 seconds after the first frame, off the event loop. At most one process SHALL maintain at a time, enforced by `locks/db-maintain.lock`. A pass SHALL sweep state files, apply bounded database row retention, including marking unread `process_failed`, `agent_failed`, and `test_failed` notifications older than the seven-day attention TTL read before pruning read rows older than 30 days, then take one step: convert a legacy database of at most 256 MiB live with a full `VACUUM` (after checking free space, at most 3 attempts per process); toast once for a larger legacy database; or free pages incrementally (2,048 per step, at most 16 steps, stopping when a step exceeds 250 ms) when at least `max(8 MiB, 10% of the file)` is free. Each pass SHALL delete up to 1,024 capability rows whose dispatch no longer exists; deleting an expired dispatch SHALL delete its capabilities in the same transaction. The vacuum report's expired-notification count SHALL be treated as an estimate from a read-only pre-count, since another process may delete eligible rows before the writable maintenance pass. A pass that freed pages SHALL truncate the write-ahead log.
+The state database SHALL maintain itself. A UI process and the daemon SHALL each run a maintenance pass at most every 10 minutes, the first at least 120 seconds after the UI's first frame or the start of the daemon's server maintenance, off the event loop. At most one process SHALL maintain at a time, enforced by `locks/db-maintain.lock`. A pass SHALL sweep state files, apply bounded database row retention, including marking unread `process_failed`, `agent_failed`, and `test_failed` notifications older than the seven-day attention TTL read before pruning read rows older than 30 days, then take one step: convert a legacy database of at most 256 MiB live with a full `VACUUM` (after checking free space, at most 3 attempts per process); toast once for a larger legacy database; or free pages incrementally (2,048 per step, at most 16 steps, stopping when a step exceeds 250 ms) when at least `max(8 MiB, 10% of the file)` is free. Each pass SHALL delete up to 1,024 capability rows whose dispatch no longer exists; deleting an expired dispatch SHALL delete its capabilities in the same transaction. The vacuum report's expired-notification count SHALL be treated as an estimate from a read-only pre-count, since another process may delete eligible rows before the writable maintenance pass. A pass that freed pages SHALL truncate the write-ahead log. Every read-write connection SHALL set `journal_size_limit` to 64 MiB.
 
 #### Scenario: Legacy database converts
 
@@ -15,6 +15,11 @@ The state database SHALL maintain itself. A UI process (never the daemon) SHALL 
 
 - **WHEN** another process holds the maintenance lock
 - **THEN** the pass does nothing and `thegn db vacuum` waits at most 30 seconds
+
+#### Scenario: A server with no UI maintains itself
+
+- **WHEN** a daemon has run for 120 seconds with no UI attached
+- **THEN** its next disk scan round runs a pass that applies row retention
 
 #### Scenario: Not enough space
 

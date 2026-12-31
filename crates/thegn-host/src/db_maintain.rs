@@ -2,7 +2,8 @@
 //!
 //! [`run_round`] is reachable solely from `measure::disk::spawn_scan`, a
 //! background worker that never runs on the event loop; the UI and the daemon's
-//! `server_maintenance` tick both start that scan. Two processes never both maintain:
+//! `server_maintenance` tick both start that scan. Each [`arm`]s the pass first:
+//! the UI after its first frame, the daemon when that task starts. Two processes never both maintain:
 //! a pass runs under the exclusive `$XDG_STATE_HOME/thegn/locks/db-maintain.lock`,
 //! which `thegn db vacuum` also takes.
 
@@ -70,7 +71,7 @@ impl PassState {
 
     /// Record the first arm instant; later calls keep it.
     fn arm(&self, now_ms: u64) {
-        // `Err` = already armed: the first frame's instant stands.
+        // `Err` = already armed: the first instant stands.
         if self
             .armed_at_ms
             .compare_exchange(
@@ -132,7 +133,7 @@ pub(crate) fn install_notice(
 }
 
 /// Arm maintenance; the first pass waits [`FIRST_PASS_DELAY`] from here.
-pub(crate) fn arm_after_first_frame() {
+pub(crate) fn arm() {
     if crate::remote_mode::active() {
         return;
     }
@@ -597,6 +598,55 @@ fn convert_round(
     }
 }
 
+/// Drives the process-wide state from another module's test. Holds the module's
+/// test lock and leaves the state disarmed, so no other test runs a due pass.
+#[cfg(test)]
+pub(crate) struct ProcessArmForTest {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl ProcessArmForTest {
+    pub(crate) fn lock() -> Self {
+        Self {
+            _guard: tests::TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        }
+    }
+
+    /// Forget any earlier arming. Call it while holding `IsolatedState`: a test
+    /// that starts a whole daemon arms this state too, and holds that instead.
+    pub(crate) fn disarm(&self) {
+        STATE.armed_at_ms.store(0, Ordering::Release);
+        STATE.next_pass_at_ms.store(0, Ordering::Release);
+        STATE.semantic_rest_until_ms.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn instant_ms(&self) -> Option<u64> {
+        STATE.armed_at_ms.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    /// [`run_round`] at an injected instant, behind the real lock file.
+    pub(crate) fn run_round_at(&self, db: &Db, now_ms: u64) -> bool {
+        run_round_with(
+            db,
+            &STATE,
+            now_ms,
+            try_maintenance_lock,
+            HostRoom::default,
+            Duration::ZERO,
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProcessArmForTest {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,7 +655,7 @@ mod tests {
     use thegn_core::semantic::EntityKind;
     use thegn_core::store::{NotificationStore, SemEntityRow, SemanticStore};
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// The instant a state armed at 0 first becomes due.
     const DUE: u64 = 120_000;
@@ -764,6 +814,47 @@ mod tests {
         assert!(!round(&db, &state, DUE + INTERVAL - 1));
         assert!(round(&db, &state, DUE + INTERVAL));
         assert!(db.entities_under("/gone/wt").unwrap().is_empty());
+    }
+
+    /// A daemon and a UI each hold their own armed state and connection; only
+    /// the lock file keeps them apart.
+    #[test]
+    fn a_daemon_and_a_ui_never_run_a_pass_at_the_same_time() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _state = crate::testenv::IsolatedState::new();
+        let (_dir, daemon_db) = temp_db();
+        let ui_db = daemon_db.open_peer().unwrap();
+        let (daemon, ui) = (armed_state(), armed_state());
+        let mut ui_ran = None;
+        // `room` is read inside the daemon's pass, with its lock held.
+        let daemon_ran = run_round_with(
+            &daemon_db,
+            &daemon,
+            DUE,
+            try_maintenance_lock,
+            || {
+                ui_ran = Some(run_round_with(
+                    &ui_db,
+                    &ui,
+                    DUE,
+                    try_maintenance_lock,
+                    HostRoom::default,
+                    Duration::ZERO,
+                ));
+                HostRoom::default()
+            },
+            Duration::ZERO,
+        );
+        assert!(daemon_ran);
+        assert_eq!(ui_ran, Some(false), "the UI pass must defer to the daemon");
+        assert!(run_round_with(
+            &ui_db,
+            &ui,
+            DUE + INTERVAL,
+            try_maintenance_lock,
+            HostRoom::default,
+            Duration::ZERO,
+        ));
     }
 
     #[test]

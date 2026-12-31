@@ -490,11 +490,12 @@ never-counted ones. The tokei pool is at most 2 threads. See the cost table on
 
 ### State database maintenance
 
-The database maintains itself; there is nothing to configure. Only a UI
-process runs maintenance (never the daemon), on the disk worker thread, behind
-the `locks/db-maintain.lock` file in the state directory, so two UIs never
-maintain at once. A pass runs at most every 10 minutes, the first one at least
-120 seconds after the first frame. Each admitted pass sweeps state files, then
+The database maintains itself; there is nothing to configure. A UI and the
+daemon both run maintenance, on the disk worker thread, so a server with no UI
+is maintained too. The `locks/db-maintain.lock` file in the state directory lets
+only one process maintain at a time. A process runs a pass at most every 10
+minutes, the first one at least 120 seconds after the UI's first frame or the
+daemon's start. Each admitted pass sweeps state files, then
 applies bounded database row retention, before considering one database
 reclamation action.
 
@@ -519,7 +520,9 @@ The database reclamation action is one of:
   pages back, 2,048 at a time, at most 16 steps a pass, stopping when a step
   takes over 250 ms.
 
-After a pass that freed pages the write-ahead log is truncated. You see a toast
+After a pass that freed pages the write-ahead log is truncated. A log that grew
+past 64 MiB, for example during a long read, shrinks back to 64 MiB when it is
+next reused. The daemon reports only to its log; in a UI you see a toast
 before and after a conversion, and one toast when a pass shrinks the file by 64
 MiB or more. Otherwise nothing. `thegn doctor` ends its db space line with
 `; auto-maintained`.

@@ -1313,6 +1313,34 @@ fn explicit_db_open_restricts_wal_and_shm_to_owner() {
 }
 
 #[test]
+fn every_read_write_open_limits_the_journal_size() {
+    fn limit(db: &Db) -> i64 {
+        db.conn()
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .unwrap()
+    }
+    const WANT: i64 = 64 * 1024 * 1024;
+
+    let (_dir, path) = compatible_v66_fixture();
+    let compatible = Db::open_compatible_at(&path, SchemaOperation::LandLifecycleBookkeeping)
+        .unwrap()
+        .unwrap();
+    assert_eq!(limit(&compatible.db), WANT, "compatible write open");
+    drop(compatible);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    let first = Db::open_at(&path).unwrap();
+    assert_eq!(limit(&first), WANT, "creating open");
+    // The limit is per connection: an open that finds the schema already
+    // verified, and skips setting WAL mode, must still set it.
+    assert_eq!(limit(&Db::open_at(&path).unwrap()), WANT, "repeat open");
+    assert_eq!(limit(&first.open_peer().unwrap()), WANT, "peer open");
+    let existing = Db::open_existing_write_at(&path).unwrap().unwrap();
+    assert_eq!(limit(&existing), WANT, "existing write open");
+}
+
+#[test]
 fn existing_write_and_compatible_opens_tighten_wide_database_files() {
     let (_dir, path) = compatible_v66_fixture();
     #[cfg(unix)]

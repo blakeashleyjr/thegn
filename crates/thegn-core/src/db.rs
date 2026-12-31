@@ -785,6 +785,16 @@ fn try_exclusive_lock(file: &std::fs::File, database: &Path) -> Result<()> {
     }
 }
 
+/// Bytes a reset write-ahead log keeps on disk. Without a limit a WAL that grew
+/// during one long read stays that size for good.
+const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Bound the on-disk WAL. The limit belongs to the connection and is not stored
+/// in the database, so every read-write open sets it.
+fn limit_journal_size(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES)
+}
+
 /// How long a process that lost the bootstrap race waits for the creating process.
 /// The same 5 s bound as the connection's SQLite busy_timeout.
 const SCHEMA_BOOTSTRAP_WAIT: std::time::Duration = std::time::Duration::from_millis(5000);
@@ -1399,6 +1409,7 @@ impl Db {
             }
             .into());
         }
+        limit_journal_size(&conn)?;
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
@@ -2261,6 +2272,9 @@ impl Db {
             .into());
         }
         validate_schema_operation(&conn, operation, observed)?;
+        if operation.access() == SchemaRequirementAccess::ReadWrite {
+            limit_journal_size(&conn)?;
+        }
 
         Ok(Some(CompatibleDb {
             db: Db {
@@ -2653,6 +2667,7 @@ impl Db {
         if !schema_verified {
             conn.pragma_update(None, "journal_mode", "WAL")?;
         }
+        limit_journal_size(&conn)?;
         // WAL + synchronous=NORMAL: commits stop fsyncing the WAL (only
         // checkpoints sync). Cold-start schema creation alone was ~25 serial
         // fsyncs (~130ms of the launch budget) under the FULL default. The DB

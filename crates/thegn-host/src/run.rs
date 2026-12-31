@@ -11803,7 +11803,7 @@ async fn event_loop<T: Terminal>(
             }
             // Deferred startup work is armed only after the writer confirms a
             // successful composed-frame write, not when bytes enter its queue.
-            crate::db_maintain::arm_after_first_frame();
+            crate::db_maintain::arm();
             tokio::task::spawn_blocking(thegn_core::diff_highlight::warm);
             if plugins_host.is_none() {
                 let config_dir = thegn_core::config::Config::path()
@@ -36851,7 +36851,7 @@ mod startup_deferred_work_tests {
             "startup_gc_wanted(&current_config)",
             "request_preview_scan(",
             "thegn-crashscan",
-            "crate::db_maintain::arm_after_first_frame()",
+            "crate::db_maintain::arm()",
             "tokio::task::spawn_blocking(thegn_core::diff_highlight::warm)",
             "crate::plugins::spawn_plugins_host_unless_remote(",
             "drawer_runtime.prewarm_files_with_identity(",

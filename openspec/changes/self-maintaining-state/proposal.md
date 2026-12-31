@@ -5,7 +5,7 @@ The background LOC and size scanners never went idle on a large registry, and th
 ## What Changes
 
 - Background lanes gate on a next-due time and sleep between sweeps; background LOC is recounted only when git state moved.
-- The UI maintains the state database itself: conversion to incremental auto-vacuum, incremental page release, bounded retention and a state-file sweep, behind one lock.
+- The UI and the daemon maintain the state database themselves: conversion to incremental auto-vacuum, incremental page release, bounded retention and a state-file sweep, behind one lock.
 - The planner simulation is the idle regression gate.
 - No config key or default changes; no schema change.
 
