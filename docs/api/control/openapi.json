@@ -14369,6 +14369,15 @@
             "items": {
               "$ref": "#/components/schemas/PrStatusRow"
             }
+          },
+          "skipped": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0,
+            "description": "Cached rows left out of `prs` because they could not be parsed. Absent\nwhen zero."
           }
         },
         "required": [

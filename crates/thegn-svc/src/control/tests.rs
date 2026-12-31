@@ -1401,19 +1401,22 @@ impl ControlApi for FakeApi {
         self.record("merge_list");
         Box::pin(async { Ok(vec![]) })
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<super::PrStatusReply>> {
         self.record("pr_status");
         Box::pin(async {
-            Ok(vec![super::PrStatusRow {
-                worktree: "/w".into(),
-                branch: "feature-x".into(),
-                number: 42,
-                title: "a change".into(),
-                state: "OPEN".into(),
-                url: "https://forge/pr/42".into(),
-                is_draft: false,
-                fetched_at: 1,
-            }])
+            Ok(super::PrStatusReply {
+                prs: vec![super::PrStatusRow {
+                    worktree: "/w".into(),
+                    branch: "feature-x".into(),
+                    number: 42,
+                    title: "a change".into(),
+                    state: "OPEN".into(),
+                    url: "https://forge/pr/42".into(),
+                    is_draft: false,
+                    fetched_at: 1,
+                }],
+                skipped: None,
+            })
         })
     }
     fn mcp_proxy_status(&self) -> BoxFuture<'_, ControlResult<super::McpProxyStatus>> {
@@ -1877,7 +1880,7 @@ impl ControlApi for FixtureLinearApi {
     ) -> BoxFuture<'a, ControlResult<String>> {
         panic!("unexpected git_commit")
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<super::PrStatusReply>> {
         panic!("unexpected pr_status")
     }
     fn notify_push(&self, _note: super::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
@@ -10222,7 +10225,7 @@ impl ControlApi for PluginsStatusApi {
     ) -> BoxFuture<'a, ControlResult<String>> {
         panic!("unexpected git_commit")
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<super::PrStatusReply>> {
         panic!("unexpected pr_status")
     }
     fn notify_push(&self, _note: super::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
@@ -12604,7 +12607,7 @@ impl ControlApi for SplitApi {
     ) -> BoxFuture<'a, ControlResult<String>> {
         panic!("unexpected git_commit")
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<super::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<super::PrStatusReply>> {
         panic!("unexpected pr_status")
     }
     fn notify_push(&self, _note: super::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
