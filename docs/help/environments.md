@@ -795,7 +795,9 @@ the agent step.
   and `land --release-sandbox` destroy.
 - **Exec deadline.** A single provider exec has an overall 31 minute deadline,
   above the 30 minute provisioning step ceiling, so shorter caller timeouts fire
-  first. On expiry the Sprites session is closed.
+  first. When a Sprites exec or a provisioning step times out, thegn stops the
+  remote process, waiting up to 10 seconds for that. The error says whether the
+  process was stopped or may still be running.
 
 - **Pull-back survives restarts.** Every successful `data = "sync"` upload
   writes a journal entry, so closing a worktree or `thegn wt rm` in any process

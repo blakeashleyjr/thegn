@@ -352,6 +352,10 @@ const DESTROY_CONFIRM_POLL: Duration = Duration::from_secs(2);
 /// provisioning ceiling.
 pub const RUN_EXEC_DEADLINE: Duration = Duration::from_secs(31 * 60);
 
+/// How long a timed-out one-shot exec may spend stopping its remote process.
+/// Above the 5 s the kill endpoint itself waits for the process to exit.
+const TIMED_OUT_EXEC_KILL_LIMIT: Duration = Duration::from_secs(10);
+
 /// Bounds simultaneous provider control calls across provider instances.
 ///
 /// Ordinary calls use only the normal global and per-authority pools. Priority
@@ -6045,7 +6049,48 @@ impl SpritesProvider {
         Box::pin(self.run_exec_within(id, argv, cwd, env, RUN_EXEC_DEADLINE)).await
     }
 
-    /// Run one-shot exec with an overall deadline covering open and output.
+    /// Stop the remote process of a one-shot exec that hit its deadline, and
+    /// build the timeout error, which says whether it was stopped. Exec sessions
+    /// outlive their stream, so closing the stream alone stops nothing.
+    ///
+    /// The text keeps `timed out`: the provisioner's sandbox-restart check
+    /// matches on it.
+    async fn exec_timeout_error(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        deadline: Duration,
+    ) -> anyhow::Error {
+        let outcome = match session {
+            None => "the remote process may still be running (no session id was announced)".into(),
+            Some(session) => {
+                match tokio::time::timeout(
+                    TIMED_OUT_EXEC_KILL_LIMIT,
+                    Box::pin(self.kill_exec_session(id, session)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => "the remote process was stopped".to_string(),
+                    Ok(Err(error)) => format!(
+                        "the remote process may still be running (stopping it failed: {error:#})"
+                    ),
+                    Err(_) => format!(
+                        "the remote process may still be running (stopping it took over {}s)",
+                        TIMED_OUT_EXEC_KILL_LIMIT.as_secs()
+                    ),
+                }
+            }
+        };
+        anyhow!(
+            "sprites: exec timed out after {}s; {outcome}",
+            deadline.as_secs()
+        )
+    }
+
+    /// Run one-shot exec with an overall deadline covering open and output. On
+    /// expiry the remote process is stopped when its session id is known, which
+    /// can add up to 10 s; wrapping this call in a
+    /// shorter timeout skips that cleanup.
     pub async fn run_exec_within(
         &self,
         id: &str,
@@ -6055,7 +6100,8 @@ impl SpritesProvider {
         deadline: Duration,
     ) -> Result<(i32, String)> {
         if self.api_version == 2 {
-            return self
+            let started = tokio::time::Instant::now();
+            let result = self
                 .run_exec_http_v2(
                     id,
                     argv,
@@ -6065,6 +6111,15 @@ impl SpritesProvider {
                     crate::vps::ssh_shim::EXEC_OUTPUT_CAP,
                 )
                 .await;
+            // The HTTP exec API announces no session id, so there is nothing to
+            // kill here; the request's own timeout is all that ended.
+            return match result {
+                Err(error) if started.elapsed() >= deadline => {
+                    let timeout = self.exec_timeout_error(id, None, deadline).await;
+                    Err(error.context(timeout.to_string()))
+                }
+                result => result,
+            };
         }
         let spec = ExecSpec {
             argv: argv.to_vec(),
@@ -6080,12 +6135,7 @@ impl SpritesProvider {
                 .await
             {
                 Ok(session) => session?,
-                Err(_) => {
-                    return Err(anyhow!(
-                        "sprites: exec exceeded its {}s deadline; the session was closed",
-                        deadline.as_secs()
-                    ));
-                }
+                Err(_) => return Err(self.exec_timeout_error(id, None, deadline).await),
             };
         let collected = match Box::pin(collect_exec_output_until(
             &mut sess.frames,
@@ -6099,10 +6149,10 @@ impl SpritesProvider {
                 if let Err(error) = sess.control.send(ExecControl::Close).await {
                     tracing::debug!(target: "thegn::provider", %error, "best-effort exec close after deadline failed");
                 }
-                return Err(anyhow!(
-                    "sprites: exec exceeded its {}s deadline; the session was closed",
-                    deadline.as_secs()
-                ));
+                let session = sess.session_id.borrow().clone();
+                return Err(self
+                    .exec_timeout_error(id, session.as_deref(), deadline)
+                    .await);
             }
         };
         if let Err(error) = sess.control.send(ExecControl::Close).await {
@@ -7775,7 +7825,7 @@ impl Provider {
     ) -> Result<(i32, String)> {
         let timeout_error = || {
             anyhow!(
-                "provider '{}' exec exceeded its {}s deadline",
+                "provider '{}' exec timed out after {}s",
                 self.name(),
                 deadline.as_secs()
             )
@@ -14627,6 +14677,128 @@ mod tests {
             .expect("exit arrived before deadline");
         assert_eq!(collected.code, Some(0));
         drop(tx);
+    }
+
+    /// A Sprites exec endpoint whose command never exits. Returns the API base
+    /// and the paths of the kill requests it received.
+    async fn hanging_exec_server(
+        session: Option<&'static str>,
+        kill_status: axum::http::StatusCode,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use axum::extract::ws::{Message, WebSocketUpgrade};
+        use axum::routing::{get, post};
+
+        let kills = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&kills);
+        let app = axum::Router::new()
+            .route(
+                "/v1/sprites/test/exec",
+                get(move |upgrade: WebSocketUpgrade| async move {
+                    upgrade.on_upgrade(move |mut socket| async move {
+                        if let Some(session) = session {
+                            let info =
+                                format!(r#"{{"type":"session_info","session_id":"{session}"}}"#);
+                            socket.send(Message::Text(info.into())).await.unwrap();
+                        }
+                        while let Some(Ok(_)) = socket.recv().await {}
+                    })
+                }),
+            )
+            .route(
+                "/v1/sprites/test/exec/{session}/kill",
+                post(move |uri: axum::http::Uri| async move {
+                    seen.lock().unwrap().push(uri.path().to_string());
+                    kill_status
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1"), kills)
+    }
+
+    async fn timed_out_exec(base: &str) -> String {
+        SpritesProvider::new(base, "tok", "test")
+            .run_exec_within("test", &["sleep".into()], None, &[], Duration::from_secs(1))
+            .await
+            .expect_err("the command never exits")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn exec_timeout_with_a_known_session_kills_it_once() {
+        let (base, kills) = hanging_exec_server(Some("sess-1"), axum::http::StatusCode::OK).await;
+        let error = timed_out_exec(&base).await;
+        assert_eq!(
+            error,
+            "sprites: exec timed out after 1s; the remote process was stopped"
+        );
+        assert_eq!(
+            *kills.lock().unwrap(),
+            ["/v1/sprites/test/exec/sess-1/kill"]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_timeout_without_a_session_says_the_process_may_still_run() {
+        let (base, kills) = hanging_exec_server(None, axum::http::StatusCode::OK).await;
+        let error = timed_out_exec(&base).await;
+        assert!(error.contains("exec timed out after 1s"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
+        assert!(kills.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exec_timeout_survives_a_failed_kill() {
+        let (base, kills) = hanging_exec_server(
+            Some("sess-1"),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        )
+        .await;
+        let error = timed_out_exec(&base).await;
+        assert!(error.contains("exec timed out after 1s"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
+        assert!(error.contains("stopping it failed"), "{error}");
+        assert_eq!(kills.lock().unwrap().len(), 1);
+    }
+
+    /// Accepts connections and never answers.
+    async fn silent_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        format!("http://{address}/v1")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exec_timeout_bounds_a_hung_kill() {
+        let base = silent_server().await;
+        let started = tokio::time::Instant::now();
+        let error = SpritesProvider::new(&base, "tok", "test")
+            .exec_timeout_error("test", Some("sess-1"), Duration::from_secs(1))
+            .await
+            .to_string();
+        assert!(started.elapsed() < CONTROL_TIMEOUT);
+        assert!(error.contains("exec timed out after 1s"), "{error}");
+        assert!(error.contains("stopping it took over 10s"), "{error}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sprites_v2_exec_timeout_says_the_process_may_still_run() {
+        let base = silent_server().await;
+        let error = SpritesProvider::new(&base, "tok", "test")
+            .with_api_version(2)
+            .run_exec_within("test", &["sleep".into()], None, &[], Duration::from_secs(1))
+            .await
+            .expect_err("the server never answers")
+            .to_string();
+        assert!(error.contains("exec timed out after 1s"), "{error}");
+        assert!(error.contains("may still be running"), "{error}");
     }
 
     #[test]

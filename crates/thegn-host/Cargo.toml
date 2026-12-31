@@ -167,6 +167,8 @@ zbus.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
 [dev-dependencies]
+# A fake Sprites exec WebSocket for the provisioning timeout test.
+axum = { workspace = true, features = ["ws"] }
 crc32fast = "1"
 # Paused-clock tests (`start_paused`, `time::advance`). This used to arrive only through
 # feature unification with iroh; declare it so the default (iroh-off) test build has it.

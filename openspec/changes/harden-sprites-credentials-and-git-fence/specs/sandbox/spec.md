@@ -58,12 +58,26 @@ until a definite 404 before revoking custody and forgetting the record.
 
 ### Requirement: Provider exec has an overall deadline
 
-`run_exec` SHALL fail after 31 minutes and Sprites SHALL send `Close`.
+`run_exec` SHALL fail after 31 minutes and Sprites SHALL send `Close`. When a
+Sprites one-shot exec times out and its session id is known, thegn SHALL send one
+kill for that session, bounded to 10 seconds. The timeout error SHALL say whether
+the remote process was stopped or may still be running. A provisioning step
+timeout SHALL use the same path.
 
 #### Scenario: Exec deadline
 
 - **WHEN** an exec runs past the deadline
 - **THEN** it returns a timeout error and the session is closed
+
+#### Scenario: Timed-out exec with a known session
+
+- **WHEN** a Sprites exec or provisioning step times out after its session id was announced
+- **THEN** one kill is sent for that session and the error says the remote process was stopped
+
+#### Scenario: Timed-out exec that cannot be stopped
+
+- **WHEN** no session id was announced, or the kill fails or takes over 10 seconds
+- **THEN** the timeout error is still returned and says the remote process may still be running
 
 ### Requirement: Close resolves before it forgets
 

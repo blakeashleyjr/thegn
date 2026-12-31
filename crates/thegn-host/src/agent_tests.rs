@@ -6830,3 +6830,60 @@ fn launch_spec_full_expands_agent_env_secrets_once() {
         "expected exactly one secret expansion attempt: {log}"
     );
 }
+
+#[test]
+fn provision_step_timeout_stops_the_remote_process() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::routing::{get, post};
+
+    let kills = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&kills);
+    let app = axum::Router::new()
+        .route(
+            "/v1/sprites/box/exec",
+            get(|upgrade: WebSocketUpgrade| async {
+                upgrade.on_upgrade(|mut socket| async move {
+                    let info = r#"{"type":"session_info","session_id":"step-1"}"#;
+                    socket.send(Message::Text(info.into())).await.unwrap();
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            }),
+        )
+        .route(
+            "/v1/sprites/box/exec/{session}/kill",
+            post(move |uri: axum::http::Uri| async move {
+                seen.lock().unwrap().push(uri.path().to_string());
+            }),
+        );
+    let server = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = server
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    server.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let provider = thegn_svc::provider::Provider::Sprites(
+        thegn_svc::provider::SpritesProvider::new(&base, "t", "box"),
+    );
+    let error = run_provision_exec(
+        &provider,
+        "box",
+        &["sleep".into()],
+        &[],
+        std::time::Duration::from_secs(1),
+    )
+    .expect_err("the step never exits")
+    .to_string();
+
+    assert_eq!(*kills.lock().unwrap(), ["/v1/sprites/box/exec/step-1/kill"]);
+    assert!(error.contains("the remote process was stopped"), "{error}");
+    // Recovery after a timed-out step keys on this text.
+    assert!(
+        crate::provision_recover::step_signals_sandbox_restart(&error),
+        "{error}"
+    );
+}

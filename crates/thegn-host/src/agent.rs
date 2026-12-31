@@ -4279,6 +4279,19 @@ pub(crate) fn provision_step_timeout(step_id: &str) -> std::time::Duration {
     }
 }
 
+/// Run one provisioning exec bounded by `limit`. The provider owns the deadline:
+/// an outer timeout would drop the future before it can stop the remote process,
+/// leaving it to overlap a retry.
+fn run_provision_exec(
+    provider: &thegn_svc::provider::Provider,
+    id: &str,
+    argv: &[String],
+    env: &[(String, String)],
+    limit: std::time::Duration,
+) -> anyhow::Result<(i32, String)> {
+    block_on_provider(|| async { provider.run_exec_within(id, argv, None, env, limit).await })
+}
+
 /// Provision a provider env into a sandbox. `name_override` forces the sandbox
 /// name (used for warm-pool SPARES, which aren't bound to a worktree); `None`
 /// derives it from the worktree as usual. `worktree` always provides the env-
@@ -5387,15 +5400,7 @@ fn provision_provider_env_inner_run(
                 // ceiling so a stall surfaces fast; build-bound steps (nix devshell)
                 // a generous one.
                 let to = provision_step_timeout(&step.id);
-                block_on_provider(|| async {
-                    match tokio::time::timeout(to, provider.run_exec(&id, &argv, None, &exec_env))
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(_) => Err(anyhow::anyhow!("exec timed out after {}s", to.as_secs())),
-                    }
-                })
-                .and_then(|(code, out)| {
+                run_provision_exec(&provider, &id, &argv, &exec_env, to).and_then(|(code, out)| {
                     if code == 0 {
                         Ok(())
                     } else {
