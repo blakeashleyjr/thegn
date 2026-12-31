@@ -477,7 +477,6 @@ fn serve_fake_daytona(state: Arc<Mutex<FakeDaytona>>) -> String {
 fn failed_warm_on_open_clears_the_attempt_only_when_its_rollback_succeeds() {
     use thegn_core::config::{Config, EnvConfig, PlacementMode};
     use thegn_core::provision_journal::{self as journal, InitialPhase};
-    use thegn_core::store::WorkspaceStore;
 
     let _state = thegn_core::testenv::IsolatedState::with_env(&[(
         "TG_TEST_DAYTONA_WARM_TOKEN",
@@ -486,10 +485,6 @@ fn failed_warm_on_open_clears_the_attempt_only_when_its_rollback_succeeds() {
     let fake = Arc::new(Mutex::new(FakeDaytona::default()));
     let dir = tempfile::tempdir().unwrap();
     let worktree = dir.path().to_string_lossy().into_owned();
-    thegn_core::db::Db::open()
-        .unwrap()
-        .put_worktree("app/wt", &worktree, &worktree, "main", None, None)
-        .unwrap();
     let cfg = Config {
         env: [(
             "cloud".into(),
