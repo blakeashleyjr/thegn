@@ -1088,6 +1088,11 @@ stderr (stdout no longer carries the stderr tail or the 1 MiB marker) and
 forwards a non-terminal stdin. TTY mode runs only when stdin and stdout are
 both terminals. Provisioning (`run_exec`) is unchanged.
 
+A new command on a Sprite first waits up to 90 s for the sprite to answer a
+read-only request, then is sent once. If the server fails or goes silent after
+that, the error says that the command may have started, and thegn does not send
+it again: check the sprite before you repeat a command that must not run twice.
+
 When a non-tty stream drops without an exit status, `sprite-exec` reattaches to
 the session the server announced, after 1, 2, 4, 8 and 15 s, printing one line
 per attempt on stderr. It asks the server to resume after the stdout and stderr

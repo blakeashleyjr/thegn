@@ -7,12 +7,28 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use thegn_svc::provider::{ExecFrame, ExecProtocolError, ExecSpec, SpritesProvider};
+use thegn_svc::provider::{
+    ExecFrame, ExecProtocolError, ExecSpec, SpritesProvider, is_definite_exec_rejection,
+    is_exec_outcome_unknown, is_exec_target_missing,
+};
 
 #[derive(Clone, Copy)]
 enum Hs {
     Accept,
+    /// Take the request, then answer `101` only after this long.
+    AcceptAfter(Duration),
     Status(u16),
+    /// Take the request, then close without answering.
+    Drop,
+}
+
+/// How the mock answers everything except the exec upgrade.
+#[derive(Clone, Copy, Default)]
+struct Wake {
+    /// `fs/list` answers 503 until this long after the mock started.
+    ready_after: Duration,
+    /// The sprite does not exist: `fs/list` and the sprite lookup answer 404.
+    missing: bool,
 }
 
 enum Out {
@@ -36,31 +52,75 @@ struct Request {
 
 struct Mock {
     base: String,
+    /// Exec upgrades only.
     requests: Arc<Mutex<Vec<Request>>>,
+    /// Targets of the plain HTTP requests (readiness reads, sprite lookups).
+    reads: Arc<Mutex<Vec<String>>>,
 }
 
 fn start_mock(scripts: Vec<Script>) -> Mock {
+    start_waking_mock(Wake::default(), scripts)
+}
+
+fn start_waking_mock(wake: Wake, scripts: Vec<Script>) -> Mock {
+    let started = Instant::now();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let scripts = Arc::new(Mutex::new(VecDeque::from(scripts)));
     let requests = Arc::new(Mutex::new(Vec::new()));
     let scripts_for_thread = Arc::clone(&scripts);
     let requests_for_thread = Arc::clone(&requests);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let reads_for_thread = Arc::clone(&reads);
 
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let Some(script) = scripts_for_thread.lock().unwrap().pop_front() else {
-                continue;
-            };
+            let scripts = Arc::clone(&scripts_for_thread);
             let requests = Arc::clone(&requests_for_thread);
-            thread::spawn(move || handle_connection(stream, script, requests));
+            let reads = Arc::clone(&reads_for_thread);
+            thread::spawn(move || {
+                let mut stream = stream;
+                let Some(request) = read_request(&mut stream) else {
+                    return;
+                };
+                if request.websocket_key.is_empty() {
+                    reads.lock().unwrap().push(request.target.clone());
+                    answer_read(&mut stream, &request.target, wake, started.elapsed());
+                    return;
+                }
+                // Recorded even when no script is left: an unexpected extra
+                // upgrade must show up in the count.
+                requests.lock().unwrap().push(request.clone());
+                let script = scripts.lock().unwrap().pop_front();
+                if let Some(script) = script {
+                    handle_connection(stream, script, request);
+                }
+            });
         }
     });
 
     Mock {
         base: format!("http://127.0.0.1:{port}/v1"),
         requests,
+        reads,
     }
+}
+
+fn answer_read(stream: &mut TcpStream, target: &str, wake: Wake, elapsed: Duration) {
+    let (status, body) = if wake.missing {
+        (404, "")
+    } else if !target.contains("/fs/list?") {
+        (200, r#"{"name":"tgtest1","status":"cold"}"#)
+    } else if elapsed < wake.ready_after {
+        (503, "")
+    } else {
+        (200, r#"{"path":"/","entries":[],"count":0}"#)
+    };
+    let response = format!(
+        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).unwrap_or_default(); // best-effort: client may have disconnected
 }
 
 fn provider(mock: &Mock) -> SpritesProvider {
@@ -132,12 +192,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
     })
 }
 
-fn handle_connection(mut stream: TcpStream, script: Script, requests: Arc<Mutex<Vec<Request>>>) {
-    let Some(request) = read_request(&mut stream) else {
-        return;
-    };
-    requests.lock().unwrap().push(request.clone());
-
+fn handle_connection(mut stream: TcpStream, script: Script, request: Request) {
     match script.handshake {
         Hs::Status(code) => {
             let response =
@@ -147,12 +202,11 @@ fn handle_connection(mut stream: TcpStream, script: Script, requests: Arc<Mutex<
             }
             return;
         }
+        Hs::Drop => return,
+        Hs::AcceptAfter(delay) => thread::sleep(delay),
         Hs::Accept => {}
     }
 
-    if request.websocket_key.is_empty() {
-        return;
-    }
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
         request.websocket_key.as_bytes(),
     );
@@ -588,31 +642,110 @@ async fn close_without_exit_is_an_error() {
     );
 }
 
+fn rejected(status: u16) -> Script {
+    Script {
+        handshake: Hs::Status(status),
+        out: Vec::new(),
+    }
+}
+
+fn exits_zero() -> Vec<Out> {
+    vec![Out::Bin(vec![3, 0])]
+}
+
+/// THE-5431: a cold sprite is waited for with reads, never with upgrades.
 #[tokio::test]
-async fn cold_open_retries_until_the_endpoint_answers() {
-    let mock = start_mock(vec![
-        Script {
-            handshake: Hs::Status(503),
-            out: Vec::new(),
-        },
-        script(vec![Out::Bin(vec![3, 0])]),
-    ]);
+async fn a_sprite_that_wakes_after_20s_gets_one_upgrade() {
+    let wake = Wake {
+        ready_after: Duration::from_secs(20),
+        ..Wake::default()
+    };
+    let mock = start_waking_mock(wake, vec![script(exits_zero())]);
     let started = Instant::now();
-    let result = provider(&mock)
+    let (code, _) = provider(&mock)
         .run_exec("tgtest1", &["sh".into()], None, &[])
         .await
         .unwrap();
-    let elapsed = started.elapsed();
+    assert_eq!(code, 0);
+    assert!(started.elapsed() >= Duration::from_secs(19));
+    assert_eq!(requests(&mock).len(), 1, "waiting must not send upgrades");
+    let reads = mock.reads.lock().unwrap().clone();
+    assert!(reads.len() > 2, "the wait polls: {reads:?}");
     assert!(
-        elapsed >= Duration::from_secs(2),
-        "retry was too fast: {elapsed:?}"
+        reads
+            .iter()
+            .all(|target| target.contains("/fs/list?") || target == "/v1/sprites/tgtest1"),
+        "only harmless reads: {reads:?}"
     );
-    assert!(
-        elapsed < Duration::from_secs(30),
-        "retry took too long: {elapsed:?}"
-    );
-    assert_eq!(result.0, 0);
+}
+
+/// THE-5431: the server starts the command from the request, so a `101` slower
+/// than the old 8 s attempt limit must not lead to a second request.
+#[tokio::test]
+async fn an_upgrade_answered_after_10s_is_sent_once() {
+    let slow = || Script {
+        handshake: Hs::AcceptAfter(Duration::from_secs(10)),
+        out: exits_zero(),
+    };
+    // A second script, so that a repeated upgrade would succeed and be counted.
+    let mock = start_mock(vec![slow(), slow()]);
+    let (code, _) = provider(&mock)
+        .run_exec("tgtest1", &["sh".into()], None, &[])
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(requests(&mock).len(), 1);
+}
+
+/// THE-5431: a 5xx or a lost connection after the request was taken does not
+/// say whether the command started: one request, reported as unknown.
+#[tokio::test]
+async fn an_ambiguous_upgrade_failure_is_unknown_and_not_retried() {
+    for handshake in [Hs::Status(500), Hs::Status(503), Hs::Status(429), Hs::Drop] {
+        let first = Script {
+            handshake,
+            out: Vec::new(),
+        };
+        let mock = start_mock(vec![first, script(exits_zero())]);
+        let error = match provider(&mock).open_exec("tgtest1", &tty_spec()).await {
+            Ok(_) => panic!("an ambiguous upgrade failure unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        assert!(is_exec_outcome_unknown(&error), "{error:#}");
+        assert!(!is_definite_exec_rejection(&error), "{error:#}");
+        assert!(error.to_string().contains("may have started"), "{error:#}");
+        assert_eq!(requests(&mock).len(), 1, "{error:#}");
+    }
+}
+
+#[tokio::test]
+async fn a_transient_definite_rejection_is_retried() {
+    let mock = start_mock(vec![rejected(409), script(exits_zero())]);
+    let (code, _) = provider(&mock)
+        .run_exec("tgtest1", &["sh".into()], None, &[])
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
     assert_eq!(requests(&mock).len(), 2);
+}
+
+/// Waiting for a deleted sprite is pointless: callers get the typed 404 at once.
+#[tokio::test]
+async fn a_missing_sprite_fails_without_waiting_for_the_budget() {
+    let wake = Wake {
+        missing: true,
+        ..Wake::default()
+    };
+    let mock = start_waking_mock(wake, vec![rejected(404)]);
+    let started = Instant::now();
+    let error = match provider(&mock).open_exec("tgtest1", &tty_spec()).await {
+        Ok(_) => panic!("a missing sprite unexpectedly opened"),
+        Err(error) => error,
+    };
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(is_exec_target_missing(&error), "{error:#}");
+    assert!(!is_exec_outcome_unknown(&error), "{error:#}");
+    assert_eq!(requests(&mock).len(), 1);
 }
 
 #[tokio::test]
@@ -664,6 +797,10 @@ async fn reattach_does_not_retry_a_cold_endpoint() {
     };
 
     assert!(format!("{error:#}").contains("503"));
+    assert!(
+        mock.reads.lock().unwrap().is_empty(),
+        "reattach sends no readiness read"
+    );
     let recorded = requests(&mock);
     assert_eq!(recorded.len(), 1);
     assert!(

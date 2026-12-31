@@ -27,6 +27,38 @@ A managed-sandbox provider SHALL declare an `exec_api` capability and, when set,
 - **THEN** it returns an `exec request too large` diagnostic before waiting for
   bidirectional stream capacity
 
+### Requirement: A fresh Sprites exec starts the command at most once
+
+The Sprites API starts the command from the WebSocket upgrade request. A fresh
+exec SHALL therefore first wait, within a 90 s budget, until a read-only
+file-system request succeeds, and only then send the upgrade, with the
+remaining budget as its timeout. It MUST NOT send the upgrade again unless the
+server's answer proves that nothing started (an HTTP 4xx other than 408 or
+429); it repeats only the statuses that can clear by themselves (409, 423,
+425). It SHALL report every other upgrade failure as an unknown outcome.
+Reattaching to an existing session sends no readiness read.
+
+#### Scenario: The sprite is cold
+
+- **WHEN** the sprite does not answer file-system reads for 20 s and then does
+- **THEN** the exec opens normally and the server sees exactly one upgrade
+
+#### Scenario: The upgrade is answered slowly
+
+- **WHEN** the server takes the upgrade and answers it after 10 s
+- **THEN** the exec opens and the server sees exactly one upgrade
+
+#### Scenario: The server fails after it took the upgrade
+
+- **WHEN** the upgrade gets a 5xx, a dropped connection or no answer in time
+- **THEN** it is not sent again, and the error says that the command may have
+  started
+
+#### Scenario: The sprite no longer exists
+
+- **WHEN** the readiness read fails and the sprite lookup answers 401, 403 or 404
+- **THEN** the exec stops waiting and reports the rejection of its upgrade
+
 ### Requirement: An interactive pane can be backed by a provider exec session
 
 A pane SHALL support a stream transport whose bytes come from a provider exec session instead of a local PTY, and it MUST feed the same emulator/grid and emit the same pane output/exit events as a PTY pane so the event loop and renderer are transport-blind.

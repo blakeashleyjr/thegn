@@ -5619,6 +5619,47 @@ pub fn is_exec_target_missing(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A fresh exec open whose upgrade request was sent but got no definite answer.
+/// The Sprites API starts the command from that request, so the command may be
+/// running. The request is never repeated.
+#[derive(Debug)]
+pub struct ExecOutcomeUnknown;
+
+impl fmt::Display for ExecOutcomeUnknown {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "sprites: exec ws connect: outcome unknown; the command may have started, so it was \
+             not sent again",
+        )
+    }
+}
+
+impl StdError for ExecOutcomeUnknown {}
+
+/// True when a failed exec open cannot say whether the command started.
+pub fn is_exec_outcome_unknown(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ExecOutcomeUnknown>().is_some()
+}
+
+/// A definite rejection (so nothing started) whose status can clear by itself.
+/// The other definite rejections, such as 401 or 404, repeat identically.
+fn is_transient_exec_rejection(error: &anyhow::Error) -> bool {
+    is_definite_exec_rejection(error)
+        && [409, 423, 425]
+            .into_iter()
+            .any(|status| is_sprites_exec_handshake_status(error, status))
+}
+
+type ExecSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Total time a fresh exec may take to wake the sprite and open the socket.
+const EXEC_CONNECT_BUDGET: Duration = Duration::from_secs(90);
+/// Longest single wake probe, and the whole upgrade of an exec that does not wake.
+const EXEC_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Pause before repeating an upgrade the server definitely rejected.
+const EXEC_REJECTION_BACKOFF: Duration = Duration::from_secs(3);
+
 fn exec_argv(spec: &ExecSpec) -> Result<Vec<String>> {
     let Some(cwd) = spec.cwd.as_deref().filter(|cwd| !cwd.trim().is_empty()) else {
         return Ok(spec.argv.clone());
@@ -5931,7 +5972,7 @@ impl SpritesProvider {
     /// runtime until the socket closes or `ExecControl::Close` is sent.
     pub async fn open_exec(&self, id: &str, spec: &ExecSpec) -> Result<ExecSession> {
         let url = exec_ws_url(self.base()?, id, spec)?;
-        let session = Box::pin(self.start_session(url, spec.tty, None, None)).await?;
+        let session = Box::pin(self.start_session(id, url, spec.tty, None, None)).await?;
         if spec.tty {
             send_initial_size(&session, spec.cols, spec.rows);
         }
@@ -5949,12 +5990,11 @@ impl SpritesProvider {
     }
 
     /// Like [`open_exec_streaming`](Self::open_exec_streaming), but the WebSocket
-    /// upgrade is attempted **exactly once**. The Sprites exec API starts the
-    /// command from the upgrade request, so the retrying cold-open loop could
-    /// start a non-idempotent command twice (a slow `101`, or a 5xx after the
-    /// server accepted it). Callers that must never run a command twice use this
-    /// and classify a failure with [`is_definite_exec_rejection`]; any other
-    /// failure leaves the dispatch outcome unknown.
+    /// upgrade is attempted **exactly once**, without waking the sprite first and
+    /// without repeating even a definite rejection. For callers that already
+    /// know the sprite is awake and own the retry decision: they classify a
+    /// failure with [`is_definite_exec_rejection`]; any other failure leaves the
+    /// dispatch outcome unknown.
     pub async fn open_exec_streaming_once(
         &self,
         id: &str,
@@ -5964,14 +6004,9 @@ impl SpritesProvider {
         let url = exec_ws_url(self.base()?, id, spec)?;
         let stderr = Arc::new(Mutex::new(StderrTail::default()));
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let session = Box::pin(self.connect_exec(
-            url,
-            false,
-            false,
-            Some(Arc::clone(&stderr)),
-            Some(done_tx),
-        ))
-        .await?;
+        let session =
+            Box::pin(self.connect_exec(url, false, Some(Arc::clone(&stderr)), Some(done_tx)))
+                .await?;
         Ok(StreamingExec {
             session,
             stderr: ExecStderr(stderr),
@@ -5983,9 +6018,14 @@ impl SpritesProvider {
         let url = exec_ws_url(self.base()?, id, spec)?;
         let stderr = Arc::new(Mutex::new(StderrTail::default()));
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let session =
-            Box::pin(self.start_session(url, spec.tty, Some(Arc::clone(&stderr)), Some(done_tx)))
-                .await?;
+        let session = Box::pin(self.start_session(
+            id,
+            url,
+            spec.tty,
+            Some(Arc::clone(&stderr)),
+            Some(done_tx),
+        ))
+        .await?;
         Ok((session, stderr, done_rx))
     }
 
@@ -5999,7 +6039,7 @@ impl SpritesProvider {
         rows: u16,
     ) -> Result<ExecSession> {
         let url = attach_ws_url(self.base()?, id, session, cols, rows)?;
-        let session = Box::pin(self.connect_exec(url, true, false, None, None)).await?;
+        let session = Box::pin(self.connect_exec(url, true, None, None)).await?;
         send_initial_size(&session, cols, rows);
         Ok(session)
     }
@@ -6021,8 +6061,7 @@ impl SpritesProvider {
         let sink = Arc::clone(&stderr.0);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let session =
-            Box::pin(self.connect_exec(url, false, false, Some(Arc::clone(&sink)), Some(done_tx)))
-                .await?;
+            Box::pin(self.connect_exec(url, false, Some(Arc::clone(&sink)), Some(done_tx))).await?;
         Ok(StreamingExec {
             session,
             stderr: ExecStderr(sink),
@@ -6254,123 +6293,161 @@ impl SpritesProvider {
             .await
     }
 
-    /// Run the WSS handshake (bearer auth) and spawn the bridge task. `tty`
-    /// selects the wire framing: raw (PTY) vs 1-byte stream-id prefixes (non-PTY).
+    /// Start a fresh exec: wake the sprite, then send the upgrade.
+    ///
+    /// The Sprites API starts the command from the upgrade request, so the
+    /// request is repeated only after an answer that proves nothing started
+    /// (THE-5431). A timeout, a transport error or a 5xx proves nothing and is
+    /// reported as [`ExecOutcomeUnknown`]. Waiting for a cold boot therefore
+    /// happens before the upgrade, with a read that is safe to repeat.
     async fn start_session(
         &self,
+        id: &str,
         url: String,
         tty: bool,
         stderr: Option<StderrSink>,
         done: Option<tokio::sync::oneshot::Sender<Option<ExecProtocolError>>>,
     ) -> Result<ExecSession> {
-        Box::pin(self.connect_exec(url, tty, true, stderr, done)).await
+        let request = self.exec_upgrade_request(&url)?;
+        let start = std::time::Instant::now();
+        Box::pin(self.wake_for_exec(id, start)).await?;
+        let ws = loop {
+            let Some(remaining) =
+                next_connect_wait(start.elapsed(), EXEC_CONNECT_BUDGET, EXEC_CONNECT_BUDGET)
+            else {
+                return Err(exec_not_started(id, "the wake used the whole budget"));
+            };
+            let error = match send_exec_upgrade(request.clone(), remaining).await {
+                Ok(ws) => break ws,
+                Err(error) => error,
+            };
+            if !is_definite_exec_rejection(&error) {
+                return Err(error.context(ExecOutcomeUnknown));
+            }
+            if !is_transient_exec_rejection(&error)
+                || start.elapsed() + EXEC_REJECTION_BACKOFF >= EXEC_CONNECT_BUDGET
+            {
+                return Err(error);
+            }
+            tracing::debug!(
+                target: "thegn::sandbox",
+                elapsed_s = start.elapsed().as_secs(),
+                %error,
+                "sprite rejected the exec upgrade before starting it; retrying"
+            );
+            tokio::time::sleep(EXEC_REJECTION_BACKOFF).await;
+        };
+        Ok(spawn_exec_driver(ws, tty, stderr, done))
     }
 
-    // Fresh exec can wait for cold boot. Reattach is already retried by the
-    // session relay and must not multiply its budget by an inner 90s loop.
+    /// Wait until a listing of `/` succeeds, within `EXEC_CONNECT_BUDGET` of
+    /// `start`. A cold sprite's endpoint can hang, so each probe is short; the
+    /// listing changes nothing and can be repeated.
+    ///
+    /// Also returns once the control plane says that waiting is pointless (the
+    /// sprite is gone, or the token is refused): the upgrade then reports that
+    /// as the typed rejection callers already classify.
+    async fn wake_for_exec(&self, id: &str, start: std::time::Instant) -> Result<()> {
+        const BACKOFF_START: Duration = Duration::from_millis(250);
+        const BACKOFF_MAX: Duration = Duration::from_secs(1);
+        let mut backoff = BACKOFF_START;
+        let mut last = "no answer".to_string();
+        loop {
+            let Some(wait) =
+                next_connect_wait(start.elapsed(), EXEC_CONNECT_BUDGET, EXEC_ATTEMPT_TIMEOUT)
+            else {
+                return Err(exec_not_started(id, &last));
+            };
+            let mut pause = backoff;
+            match tokio::time::timeout(wait, self.list_dir(id, "/")).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => {
+                    if let Some(limit) = error.downcast_ref::<SpritesRateLimitError>() {
+                        pause = pause.max(limit.retry_after);
+                    }
+                    last = error.to_string();
+                }
+                Err(_) => last = "the readiness read timed out".to_string(),
+            }
+            let Some(wait) =
+                next_connect_wait(start.elapsed(), EXEC_CONNECT_BUDGET, EXEC_ATTEMPT_TIMEOUT)
+            else {
+                return Err(exec_not_started(id, &last));
+            };
+            // No answer here means "keep waiting", like any other status.
+            if let Ok(Ok(status)) = tokio::time::timeout(wait, self.sprite_lookup_status(id)).await
+                && matches!(status.as_u16(), 401 | 403 | 404)
+            {
+                return Ok(());
+            }
+            tracing::debug!(
+                target: "thegn::sandbox",
+                elapsed_s = start.elapsed().as_secs(),
+                error = %last,
+                "sprite not ready for exec (cold boot?); waiting"
+            );
+            let Some(pause) = next_connect_wait(start.elapsed(), EXEC_CONNECT_BUDGET, pause) else {
+                return Err(exec_not_started(id, &last));
+            };
+            tokio::time::sleep(pause).await;
+            backoff = (backoff * 2).min(BACKOFF_MAX);
+        }
+    }
+
+    /// The HTTP status of the control plane's sprite lookup, which does not
+    /// need the sprite to be awake.
+    async fn sprite_lookup_status(&self, id: &str) -> Result<reqwest::StatusCode> {
+        let _permit = CONTROL_GATE.acquire(&self.authority()?).await?;
+        let response = self
+            .client
+            .get(self.sprite_name_url(id)?)
+            .bearer_auth(&self.token)
+            .headers(self.request_headers())
+            .timeout(CONTROL_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| redacted_transport_error("sprites", "GET /sprites/{name}", &error))?;
+        Ok(response.status())
+    }
+
+    /// Run the WSS handshake once and spawn the bridge task. `tty` selects the
+    /// wire framing: raw (PTY) vs 1-byte stream-id prefixes (non-PTY). Reattach
+    /// uses this directly: the session relay already retries it and must not
+    /// multiply its budget by an inner loop.
     async fn connect_exec(
         &self,
         url: String,
         tty: bool,
-        cold_open: bool,
         stderr: Option<StderrSink>,
         done: Option<tokio::sync::oneshot::Sender<Option<ExecProtocolError>>>,
     ) -> Result<ExecSession> {
+        let request = self.exec_upgrade_request(&url)?;
+        let ws = send_exec_upgrade(request, EXEC_ATTEMPT_TIMEOUT).await?;
+        Ok(spawn_exec_driver(ws, tty, stderr, done))
+    }
+
+    fn exec_upgrade_request(
+        &self,
+        url: &str,
+    ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let auth: tokio_tungstenite::tungstenite::http::HeaderValue =
             format!("Bearer {}", self.token)
                 .parse()
                 .context("sprites: exec auth header")?;
-        // A freshly-created sprite's exec endpoint isn't up during its first cold
-        // boot, so a single `connect_async` hangs on a dead endpoint (~OS timeout)
-        // and then fatally aborts the provision's `workspace` step. Retry with a
-        // short per-attempt timeout + backoff so the connect lands the moment the
-        // sprite warms, within a bounded budget (a genuinely unreachable sprite
-        // still errors, just after the budget rather than on a lone long hang).
-        const ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
-        const CONNECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
-        const BACKOFF: std::time::Duration = std::time::Duration::from_secs(3);
-        let start = std::time::Instant::now();
-        let ws = loop {
-            let mut req = url
-                .clone()
-                .into_client_request()
-                .context("sprites: build exec ws request")?;
-            req.headers_mut().insert("Authorization", auth.clone());
-            if self.api_version == 2 {
-                req.headers_mut().insert(
-                    "Sprites-Api-Version",
-                    "2026-12-01"
-                        .parse()
-                        .context("sprites: API version header")?,
-                );
-            }
-            let Some(attempt_timeout) =
-                next_connect_wait(start.elapsed(), CONNECT_BUDGET, ATTEMPT_TIMEOUT)
-            else {
-                return Err(anyhow!(
-                    "sprites: exec ws connect timed out after {}s",
-                    start.elapsed().as_secs()
-                ));
-            };
-            // Interactive keystrokes should not wait behind Nagle, as with ssh.
-            match tokio::time::timeout(
-                attempt_timeout,
-                Box::pin(tokio_tungstenite::connect_async_with_config(
-                    req,
-                    Some(exec_ws_config()),
-                    true,
-                )),
-            )
-            .await
-            {
-                Ok(Ok((ws, _resp))) => break ws,
-                res => {
-                    let permanent = matches!(&res, Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response)))
-                        if response.status().is_client_error()
-                            && !matches!(response.status().as_u16(), 408 | 429));
-                    if !cold_open || permanent {
-                        return match res {
-                            Ok(Err(e)) => Err(e).context("sprites: exec ws connect"),
-                            _ => Err(anyhow!(
-                                "sprites: exec ws connect timed out after {}s",
-                                start.elapsed().as_secs()
-                            )),
-                        };
-                    }
-                    tracing::debug!(
-                        target: "thegn::sandbox",
-                        elapsed_s = start.elapsed().as_secs(),
-                        "sprite exec endpoint not ready (cold boot?); retrying connect"
-                    );
-                    let Some(backoff) = next_connect_wait(start.elapsed(), CONNECT_BUDGET, BACKOFF)
-                    else {
-                        return match res {
-                            Ok(Err(e)) => Err(e).context("sprites: exec ws connect"),
-                            _ => Err(anyhow!(
-                                "sprites: exec ws connect timed out after {}s",
-                                start.elapsed().as_secs()
-                            )),
-                        };
-                    };
-                    tokio::time::sleep(backoff).await;
-                }
-            }
-        };
-
-        let (frames_tx, frames_rx) = tokio::sync::mpsc::channel::<ExecFrame>(EXEC_CHANNEL_CAPACITY);
-        let (control_tx, control_rx) = tokio::sync::mpsc::channel::<ExecControl>(256);
-        let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
-
-        tokio::spawn(Box::pin(drive_exec(
-            ws, tty, frames_tx, control_rx, sid_tx, stderr, done,
-        )));
-
-        Ok(ExecSession {
-            frames: frames_rx,
-            control: control_tx,
-            session_id: sid_rx,
-        })
+        let mut request = url
+            .into_client_request()
+            .context("sprites: build exec ws request")?;
+        request.headers_mut().insert("Authorization", auth);
+        if self.api_version == 2 {
+            request.headers_mut().insert(
+                "Sprites-Api-Version",
+                "2026-12-01"
+                    .parse()
+                    .context("sprites: API version header")?,
+            );
+        }
+        Ok(request)
     }
 
     /// Open a raw TCP relay to an in-sandbox `host:port` over the Sprites `/proxy`
@@ -6399,6 +6476,58 @@ impl SpritesProvider {
             tx: to_srv_tx,
             end: end_rx,
         })
+    }
+}
+
+/// The error for a fresh exec whose sprite never woke: no upgrade was sent.
+fn exec_not_started(id: &str, reason: &str) -> anyhow::Error {
+    anyhow!(
+        "sprites: exec ws connect: sprite {id} never became ready within {}s, so the command was \
+         not started: {reason}",
+        EXEC_CONNECT_BUDGET.as_secs()
+    )
+}
+
+/// Send one exec upgrade request and wait up to `timeout` for the answer.
+async fn send_exec_upgrade(
+    request: tokio_tungstenite::tungstenite::http::Request<()>,
+    timeout: Duration,
+) -> Result<ExecSocket> {
+    // Interactive keystrokes should not wait behind Nagle, as with ssh.
+    let connect = Box::pin(tokio_tungstenite::connect_async_with_config(
+        request,
+        Some(exec_ws_config()),
+        true,
+    ));
+    match tokio::time::timeout(timeout, connect).await {
+        Ok(Ok((ws, _response))) => Ok(ws),
+        Ok(Err(error)) => Err(error).context("sprites: exec ws connect"),
+        Err(_) => Err(anyhow!(
+            "sprites: exec ws connect timed out after {}s",
+            timeout.as_secs()
+        )),
+    }
+}
+
+/// Spawn the task that bridges an open exec socket to the session's channels.
+fn spawn_exec_driver(
+    ws: ExecSocket,
+    tty: bool,
+    stderr: Option<StderrSink>,
+    done: Option<tokio::sync::oneshot::Sender<Option<ExecProtocolError>>>,
+) -> ExecSession {
+    let (frames_tx, frames_rx) = tokio::sync::mpsc::channel::<ExecFrame>(EXEC_CHANNEL_CAPACITY);
+    let (control_tx, control_rx) = tokio::sync::mpsc::channel::<ExecControl>(256);
+    let (sid_tx, sid_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+
+    tokio::spawn(Box::pin(drive_exec(
+        ws, tty, frames_tx, control_rx, sid_tx, stderr, done,
+    )));
+
+    ExecSession {
+        frames: frames_rx,
+        control: control_tx,
+        session_id: sid_rx,
     }
 }
 

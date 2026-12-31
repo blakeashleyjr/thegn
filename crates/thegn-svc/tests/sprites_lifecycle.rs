@@ -119,7 +119,10 @@ fn sprites_lifecycle_happy_path() {
             "POST /v1/sprites".to_owned(),
             "PUT /v1/sprites/tgtest1/fs/write".to_owned(),
             "GET /v1/sprites/tgtest1/fs/read".to_owned(),
+            // Each fresh exec first reads the root listing to wake the sprite.
+            "GET /v1/sprites/tgtest1/fs/list".to_owned(),
             "GET /v1/sprites/tgtest1/exec".to_owned(),
+            "GET /v1/sprites/tgtest1/fs/list".to_owned(),
             "GET /v1/sprites/tgtest1/exec".to_owned(),
             "GET /v1/sprites/tgtest1/exec/1847".to_owned(),
             "GET /v1/sprites/tgtest1/fs/read".to_owned(),

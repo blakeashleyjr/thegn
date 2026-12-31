@@ -235,7 +235,7 @@ impl SpritesProvider {
     ) -> Result<String> {
         anyhow::ensure!(!spec.tty, "sprites: a detached exec is non-tty");
         let url = detached_ws_url(&super::exec_ws_url(self.base()?, id, spec)?, max_run)?;
-        let mut session = Box::pin(self.connect_exec(url, false, false, None, None)).await?;
+        let mut session = Box::pin(self.connect_exec(url, false, None, None)).await?;
         let until = tokio::time::Instant::now() + DETACH_ANNOUNCE_WAIT;
         let announced = loop {
             let current = session.session_id.borrow().clone();

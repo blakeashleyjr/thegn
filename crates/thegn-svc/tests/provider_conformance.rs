@@ -163,6 +163,8 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, ledger_file: &std::path::
             );
             ("200 OK", b"{}".to_vec())
         }
+        // The readiness read a fresh exec makes before its upgrade.
+        ("GET", p) if p.ends_with("/fs/list") => ("200 OK", br#"{"entries":[]}"#.to_vec()),
         ("GET", p) if p.starts_with("/v1/sprites/") => {
             let name = p.trim_start_matches("/v1/sprites/");
             let st = state.lock().unwrap();
