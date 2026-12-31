@@ -245,6 +245,11 @@ The `issues.list` capability (`thegn api call issues.list` or HTTP `GET
 account is listed with its account, provider, kind and reason; validated rows
 from a partial account are kept. `complete` is true only when all accounts
 answer fully, and the call fails only if every configured account fails.
+That error names each account as `<provider>/<account>: <class>`, where the
+class is `auth`, `transient`, `unsupported`, `not_configured`, `not_installed`,
+`not_found`, `rate_limited` or `other`. The code is `failed_precondition` when
+every account needs a configuration or credential fix, and `unavailable` when at
+least one may succeed on a retry.
 A GitHub listing or search that exceeds the 100-issue cap with no `limit` is
 reported as a partial account. A full Kaneo project page is also partial unless
 the requested limit was met; rows already seen are kept and `complete` is false.

@@ -310,6 +310,19 @@ limit through their account-page continuation.
 - **AND** provider completion order does not change the configured traversal
   order
 
+#### Scenario: Every configured account fails
+
+- **WHEN** no account can answer a daemon `issues.list` traversal
+- **THEN** the error names every account with a fixed reason class and no
+  provider diagnostic text
+- **AND** it is a failed precondition when every class needs an operator fix,
+  and unavailable otherwise
+
+#### Scenario: One account fails and another is empty
+
+- **WHEN** one account fails and another returns no issues
+- **THEN** the daemon returns an empty listing that reports the failed account
+
 #### Scenario: A continuation is reused under a changed scope
 
 - **WHEN** a caller changes the workspace, resolved accounts, or filters

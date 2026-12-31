@@ -182,199 +182,184 @@ async fn every_issues_method_confines_an_explicit_repo() {
     }
 }
 
-#[test]
-fn issues_list_keeps_partial_rows_and_reports_the_gap() {
-    use thegn_svc::issue::IssueError;
-
-    let a1 = thegn_core::issue::Issue {
-        provider: "linear".into(),
-        id: "linear:A-1".into(),
-        number: "A-1".into(),
-        ..Default::default()
-    };
-    let b1 = thegn_core::issue::Issue {
-        provider: "jira".into(),
-        id: "jira:B-1".into(),
-        number: "B-1".into(),
-        ..Default::default()
-    };
-    let listing = merge_issue_accounts(
-        vec![
-            (
-                "work".into(),
-                "linear",
-                Err(IssueError::PartialList {
-                    issues: vec![a1.clone()],
-                    reason: "page cap",
-                }),
-            ),
-            ("home".into(), "jira", Ok(vec![b1.clone()])),
-        ],
-        0,
-    )
-    .unwrap();
-
-    assert!(listing.issues.contains(&a1));
-    assert!(listing.issues.contains(&b1));
-    assert!(!listing.complete);
-    assert_eq!(listing.incomplete.len(), 1);
-    assert_eq!(
-        listing.incomplete[0],
-        IssueListGap {
-            account: "work".into(),
-            provider: "linear".into(),
-            kind: "partial".into(),
-            reason: "page cap".into(),
+/// A Jira instance that answers every request with the next canned response,
+/// repeating the last one.
+async fn fake_jira(responses: Vec<(u16, String)>) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut served = 0;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let (status, body) = &responses[served.min(responses.len() - 1)];
+            served += 1;
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if stream.write_all(reply.as_bytes()).await.is_err() {
+                break;
+            }
         }
-    );
+    });
+    url
 }
 
-#[test]
-fn issues_list_partial_rows_with_a_bad_identity_are_dropped() {
-    use thegn_svc::issue::IssueError;
+/// A Jira search page. `total` above the rows served so far asks for another.
+fn jira_page(keys: &[&str], total: usize) -> (u16, String) {
+    let issues: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            serde_json::json!({
+                "id": key,
+                "key": key,
+                "self": format!("http://jira.example/{key}"),
+                "fields": { "summary": key },
+            })
+        })
+        .collect();
+    let body = serde_json::json!({ "startAt": 0, "total": total, "issues": issues });
+    (200, body.to_string())
+}
 
-    let valid = thegn_core::issue::Issue {
-        provider: "linear".into(),
-        id: "linear:A-1".into(),
-        number: "A-1".into(),
-        ..Default::default()
-    };
-    let mismatched = thegn_core::issue::Issue {
-        provider: "linear".into(),
-        id: "jira:B-1".into(),
-        number: "B-1".into(),
-        ..Default::default()
-    };
-    let listing = merge_issue_accounts(
-        vec![(
-            "work".into(),
-            "linear",
-            Err(IssueError::PartialList {
-                issues: vec![valid.clone(), mismatched],
-                reason: "page cap",
-            }),
-        )],
-        0,
+fn jira_refusal(status: u16) -> (u16, String) {
+    (status, "{}".into())
+}
+
+/// A service with one Jira account per `(name, responses)`, in that order.
+async fn jira_service(accounts: Vec<(&str, Vec<(u16, String)>)>) -> DaemonService {
+    let mut config = thegn_core::config::Config::default();
+    for (name, responses) in accounts {
+        config
+            .issues
+            .issue_accounts
+            .push(thegn_core::config::IssueAccount {
+                name: name.into(),
+                provider: thegn_core::config::IssueProviderKind::Jira,
+                base_url: fake_jira(responses).await,
+                token: "synthetic-token".into(),
+                api_version: thegn_core::config::JiraApiVersion::V2,
+                ..Default::default()
+            });
+    }
+    service_with_config(0, config).0
+}
+
+#[tokio::test]
+async fn issues_list_all_failed_accounts_are_named_with_a_reason_class() {
+    let svc = jira_service(vec![
+        ("work", vec![jira_refusal(401)]),
+        ("home", vec![jira_refusal(403)]),
+    ])
+    .await;
+    let filter = thegn_core::issue::IssueFilter::default();
+    match svc.issues_list(&filter, None).await {
+        Err(ControlError::FailedPrecondition(message)) => assert_eq!(
+            message,
+            "issues.list: every configured account errored (jira/work: auth; jira/home: auth)"
+        ),
+        other => panic!("expected FailedPrecondition, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn issues_list_all_failed_is_unavailable_when_a_retry_may_succeed() {
+    let svc = jira_service(vec![
+        ("work", vec![jira_refusal(401)]),
+        ("home", vec![jira_refusal(503)]),
+    ])
+    .await;
+    let filter = thegn_core::issue::IssueFilter::default();
+    match svc.issues_list(&filter, None).await {
+        Err(ControlError::Unavailable(message)) => assert!(
+            message.contains("jira/work: auth; jira/home: other"),
+            "{message}"
+        ),
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn issues_list_all_failed_names_accounts_from_earlier_pages() {
+    let names = ["a", "b", "c", "d", "e"];
+    let svc = jira_service(
+        names
+            .iter()
+            .map(|name| (*name, vec![jira_refusal(401)]))
+            .collect(),
     )
-    .unwrap();
+    .await;
+    // One request reads at most four accounts, so the fifth is on a second page.
+    let mut filter = thegn_core::issue::IssueFilter::default();
+    let first = svc.issues_list(&filter, None).await.unwrap();
+    filter.cursor = first.cursor;
+    match svc.issues_list(&filter, None).await {
+        Err(ControlError::FailedPrecondition(message)) => {
+            for name in names {
+                assert!(message.contains(&format!("jira/{name}: auth")), "{message}");
+            }
+        }
+        other => panic!("expected FailedPrecondition, got {other:?}"),
+    }
+}
 
-    assert_eq!(listing.issues, vec![valid]);
+#[tokio::test]
+async fn issues_list_one_failed_and_one_empty_account_is_a_listing_with_a_gap() {
+    let svc = jira_service(vec![
+        ("work", vec![jira_refusal(401)]),
+        ("home", vec![jira_page(&[], 0)]),
+    ])
+    .await;
+    let filter = thegn_core::issue::IssueFilter::default();
+    let listing = svc.issues_list(&filter, None).await.unwrap();
+
+    assert!(listing.issues.is_empty());
     assert!(!listing.complete);
     assert_eq!(listing.incomplete.len(), 1);
-    assert_eq!(listing.incomplete[0].kind, "partial");
-}
-
-#[test]
-fn issues_list_single_partial_account_is_not_an_error() {
-    use thegn_svc::issue::IssueError;
-
-    let issue = thegn_core::issue::Issue {
-        provider: "linear".into(),
-        id: "linear:A-1".into(),
-        number: "A-1".into(),
-        ..Default::default()
-    };
-    let listing = merge_issue_accounts(
-        vec![(
-            "work".into(),
-            "linear",
-            Err(IssueError::PartialList {
-                issues: vec![issue.clone()],
-                reason: "page cap",
-            }),
-        )],
-        0,
-    )
-    .unwrap();
-
-    assert_eq!(listing.issues, vec![issue]);
-    assert!(!listing.complete);
-}
-
-#[test]
-fn issues_list_failed_account_is_reported_not_silent() {
-    use thegn_svc::issue::IssueError;
-
-    let issue = thegn_core::issue::Issue {
-        id: "linear:A-1".into(),
-        ..Default::default()
-    };
-    let listing = merge_issue_accounts(
-        vec![
-            ("work".into(), "linear", Ok(vec![issue.clone()])),
-            ("home".into(), "jira", Err(IssueError::Api("401".into()))),
-        ],
-        0,
-    )
-    .unwrap();
-
-    assert_eq!(listing.issues, vec![issue]);
-    assert!(!listing.complete);
-    assert_eq!(listing.incomplete.len(), 1);
+    assert_eq!(listing.incomplete[0].account, "work");
     assert_eq!(listing.incomplete[0].kind, "failed");
     assert!(listing.incomplete[0].reason.contains("401"));
 }
 
-#[test]
-fn issues_list_all_failed_accounts_still_error() {
-    use thegn_svc::issue::IssueError;
+#[tokio::test]
+async fn issues_list_keeps_partial_rows_and_reports_the_gap() {
+    // `work` promises five rows and then returns none: a partial listing.
+    let svc = jira_service(vec![
+        ("work", vec![jira_page(&["A-1"], 5), jira_page(&[], 5)]),
+        ("home", vec![jira_page(&["B-1"], 1)]),
+    ])
+    .await;
+    let filter = thegn_core::issue::IssueFilter::default();
+    let listing = svc.issues_list(&filter, None).await.unwrap();
 
-    let result = merge_issue_accounts(
-        vec![
-            ("work".into(), "linear", Err(IssueError::Api("401".into()))),
-            ("home".into(), "jira", Err(IssueError::Api("403".into()))),
-        ],
-        0,
-    );
-
-    match result {
-        Err(ControlError::Internal(error)) => {
-            assert!(
-                error
-                    .to_string()
-                    .contains("every configured account errored")
-            );
-        }
-        other => panic!("expected all-failed internal error, got {other:?}"),
-    }
-}
-
-#[test]
-fn issues_list_aggregate_limit_is_reported_as_incomplete() {
-    let the_rows = (1..=120)
-        .map(|index| thegn_core::issue::Issue {
-            provider: "linear".into(),
-            id: format!("linear:THE-{index}"),
-            number: format!("THE-{index}"),
-            ..Default::default()
-        })
-        .collect();
-    let age_rows = (1..=40)
-        .map(|index| thegn_core::issue::Issue {
-            provider: "linear".into(),
-            id: format!("linear:AGE-{index}"),
-            number: format!("AGE-{index}"),
-            ..Default::default()
-        })
-        .collect();
-    let listing = merge_issue_accounts(
-        vec![
-            ("the".into(), "linear", Ok(the_rows)),
-            ("age".into(), "linear", Ok(age_rows)),
-        ],
-        150,
-    )
-    .unwrap();
-
-    assert_eq!(listing.issues.len(), 150);
+    let ids: Vec<_> = listing.issues.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids, ["jira:A-1", "jira:B-1"]);
     assert!(!listing.complete);
     assert_eq!(listing.incomplete.len(), 1);
-    assert_eq!(listing.incomplete[0].account, "aggregate");
-    assert!(
-        listing.incomplete[0]
-            .reason
-            .contains("truncated to 150 rows")
-    );
+    assert_eq!(listing.incomplete[0].account, "work");
+    assert_eq!(listing.incomplete[0].kind, "partial");
+}
+
+#[tokio::test]
+async fn issues_list_aggregate_limit_keeps_the_rest_behind_a_cursor() {
+    let svc = jira_service(vec![("work", vec![jira_page(&["A-1", "A-2"], 2)])]).await;
+    let filter = thegn_core::issue::IssueFilter {
+        limit: 1,
+        ..Default::default()
+    };
+    let listing = svc.issues_list(&filter, None).await.unwrap();
+
+    assert_eq!(listing.issues.len(), 1);
+    assert!(!listing.complete);
+    assert!(listing.cursor.is_some());
 }
 
 #[tokio::test]
@@ -557,6 +542,7 @@ fn issues_list_cursor_is_opaque_bounded_and_scope_data_round_trips() {
             pages_read: 1,
         }],
         incomplete: vec![],
+        failures: vec![],
         traversal_index: 0,
         buffered: Vec::new(),
     };
@@ -668,6 +654,7 @@ fn issues_list_cursor_rejects_changed_workspace_accounts_and_filters() {
             },
         ],
         incomplete: Vec::new(),
+        failures: Vec::new(),
         traversal_index: 0,
         buffered: Vec::new(),
     };

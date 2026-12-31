@@ -6,6 +6,7 @@
 //! runtime.
 
 use super::*;
+use thegn_core::seam::SeamError as _;
 
 impl DaemonService {
     pub(super) fn issues_comment_impl<'a>(
@@ -203,6 +204,7 @@ impl DaemonService {
                         })
                         .collect(),
                     incomplete: Vec::new(),
+                    failures: Vec::new(),
                     traversal_index: 0,
                     buffered: Vec::new(),
                 },
@@ -298,6 +300,11 @@ impl DaemonService {
                     }
                     Ok(Err(error @ thegn_svc::issue::IssueError::Unsupported(_))) => {
                         unsupported_accounts += 1;
+                        state.failures.push(IssueListFailure {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            class: error.class(),
+                        });
                         let reason = error.to_string();
                         state.incomplete.push(IssueListGap {
                             account: account.display_account.clone(),
@@ -309,6 +316,11 @@ impl DaemonService {
                         state.traversal_index += 1;
                     }
                     Ok(Err(error)) => {
+                        state.failures.push(IssueListFailure {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            class: error.class(),
+                        });
                         let reason = error.to_string();
                         state.incomplete.push(IssueListGap {
                             account: account.display_account.clone(),
@@ -320,6 +332,11 @@ impl DaemonService {
                         state.traversal_index += 1;
                     }
                     Err(_) => {
+                        state.failures.push(IssueListFailure {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            class: thegn_core::seam::ErrorClass::Transient,
+                        });
                         state.incomplete.push(IssueListGap {
                             account: account.display_account.clone(),
                             provider: account.provider.clone(),
@@ -347,9 +364,7 @@ impl DaemonService {
                 && state.incomplete.len() == accounts.len()
                 && state.incomplete.iter().all(|gap| gap.kind == "failed")
             {
-                return Err(ControlError::Internal(anyhow::anyhow!(
-                    "issues.list: every configured account errored"
-                )));
+                return Err(issue_list_all_failed_error(&state.failures));
             }
             let cursor = (state.positions.iter().any(|position| !position.complete)
                 || !state.buffered.is_empty())

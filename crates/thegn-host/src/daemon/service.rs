@@ -2437,6 +2437,58 @@ fn issue_router_control_error(
     }
 }
 
+/// The fixed reason class reported for a failed `issues.list` account. The
+/// provider's own text stays in the listing's `incomplete` entries.
+fn issue_list_failure_class(class: thegn_core::seam::ErrorClass) -> &'static str {
+    use thegn_core::seam::ErrorClass;
+    match class {
+        ErrorClass::Unsupported => "unsupported",
+        ErrorClass::NotInstalled => "not_installed",
+        ErrorClass::NotConfigured => "not_configured",
+        ErrorClass::Auth => "auth",
+        ErrorClass::Transient => "transient",
+        ErrorClass::NotFound => "not_found",
+        ErrorClass::RateLimited => "rate_limited",
+        ErrorClass::Other => "other",
+    }
+}
+
+/// The error for a listing no account could answer. `FailedPrecondition` when
+/// every account needs an operator fix, otherwise `Unavailable`: the other
+/// classes (which include provider 5xx) may succeed on a retry.
+fn issue_list_all_failed_error(failures: &[IssueListFailure]) -> ControlError {
+    use thegn_core::seam::ErrorClass;
+    let accounts: Vec<String> = failures
+        .iter()
+        .map(|failure| {
+            format!(
+                "{}/{}: {}",
+                failure.provider,
+                failure.account,
+                issue_list_failure_class(failure.class)
+            )
+        })
+        .collect();
+    let message = format!(
+        "issues.list: every configured account errored ({})",
+        accounts.join("; ")
+    );
+    let needs_operator = failures.iter().all(|failure| {
+        matches!(
+            failure.class,
+            ErrorClass::Unsupported
+                | ErrorClass::NotInstalled
+                | ErrorClass::NotConfigured
+                | ErrorClass::Auth
+        )
+    });
+    if needs_operator {
+        ControlError::FailedPrecondition(message)
+    } else {
+        ControlError::Unavailable(message)
+    }
+}
+
 fn safe_linear_update_diagnostic(message: &str) -> bool {
     let Some(reason) = message.strip_prefix("Linear update failed: ") else {
         return false;
@@ -2458,14 +2510,6 @@ fn safe_linear_update_diagnostic(message: &str) -> bool {
     })
 }
 
-/// One account's listing: (account label, provider id, result).
-#[cfg(test)]
-type AccountListing<'a> = (
-    String,
-    &'a str,
-    Result<Vec<thegn_core::issue::Issue>, thegn_svc::issue::IssueError>,
-);
-
 const ISSUE_LIST_CURSOR_MAX_BYTES: usize = 16 * 1024;
 const ISSUE_LIST_DEFAULT_LIMIT: usize = 200;
 const ISSUE_LIST_ACCOUNT_PAGE_BUDGET: usize = 1_000;
@@ -2479,8 +2523,17 @@ struct IssueListCursor {
     config_digest: String,
     positions: Vec<IssueListAccountPosition>,
     incomplete: Vec<IssueListGap>,
+    /// Accounts that failed outright, kept across pages for the all-failed error.
+    failures: Vec<IssueListFailure>,
     traversal_index: usize,
     buffered: Vec<thegn_core::issue::Issue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct IssueListFailure {
+    provider: String,
+    account: String,
+    class: thegn_core::seam::ErrorClass,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2595,93 +2648,6 @@ fn issue_list_cursor_scope_matches(
         && &state.filters == filters
         && state.config_digest == config_digest
         && state.positions.len() == accounts.len()
-}
-
-#[cfg(test)]
-fn merge_issue_accounts(
-    per_provider: Vec<AccountListing<'_>>,
-    limit: usize,
-) -> ControlResult<IssueListing> {
-    let total = per_provider.len();
-    let mut failed = Vec::new();
-    let mut issues = Vec::new();
-    let mut incomplete = Vec::new();
-
-    for (account, provider, result) in per_provider {
-        match result {
-            Ok(mut rows) => issues.append(&mut rows),
-            Err(thegn_svc::issue::IssueError::PartialList {
-                issues: rows,
-                reason,
-            }) => {
-                tracing::warn!(account = %account, provider, reason, "issues.list account was partial");
-                issues.extend(rows.into_iter().filter_map(|issue| {
-                    match thegn_svc::issue::validate_issue_identity(&issue) {
-                        Ok(()) => Some(issue),
-                        Err(error) => {
-                            tracing::warn!(
-                                account = %account,
-                                provider,
-                                error = %error,
-                                "partial issue identity rejected"
-                            );
-                            None
-                        }
-                    }
-                }));
-                incomplete.push(IssueListGap {
-                    account,
-                    provider: provider.to_string(),
-                    kind: "partial".into(),
-                    reason: reason.to_string(),
-                });
-            }
-            Err(error) => {
-                if matches!(
-                    &error,
-                    thegn_svc::issue::IssueError::Unsupported(_)
-                        | thegn_svc::issue::IssueError::UnsupportedPatchFields(_)
-                        | thegn_svc::issue::IssueError::EmptyPatch
-                        | thegn_svc::issue::IssueError::Parse(_)
-                        | thegn_svc::issue::IssueError::UnknownAccount { .. }
-                ) {
-                    return Err(issue_router_control_error("list", "filters", error));
-                }
-                let reason = error.to_string();
-                tracing::warn!(account = %account, provider, error = %reason, "issues.list account failed");
-                failed.push(format!("{provider}/{account}: {reason}"));
-                incomplete.push(IssueListGap {
-                    account,
-                    provider: provider.to_string(),
-                    kind: "failed".into(),
-                    reason,
-                });
-            }
-        }
-    }
-    if total > 0 && failed.len() == total {
-        return Err(ControlError::Internal(anyhow::anyhow!(
-            "issues.list: every configured account errored — {}",
-            failed.join("; ")
-        )));
-    }
-    if limit > 0 && issues.len() > limit {
-        issues.truncate(limit);
-        incomplete.push(IssueListGap {
-            account: "aggregate".into(),
-            provider: "thegn".into(),
-            kind: "partial".into(),
-            reason: format!(
-                "merged issue listing was truncated to {limit} rows; cursor continuation is unsupported"
-            ),
-        });
-    }
-    Ok(IssueListing {
-        complete: incomplete.is_empty(),
-        issues,
-        cursor: None,
-        incomplete,
-    })
 }
 
 // The daemon's stage_dispatch_env binds a stage launch to its roster row.
@@ -8243,201 +8209,6 @@ mod integration_tests {
         }
     }
 
-    #[test]
-    fn issues_list_keeps_partial_rows_and_reports_the_gap() {
-        use thegn_svc::issue::IssueError;
-
-        let a1 = thegn_core::issue::Issue {
-            provider: "linear".into(),
-            id: "linear:A-1".into(),
-            number: "A-1".into(),
-            ..Default::default()
-        };
-        let b1 = thegn_core::issue::Issue {
-            provider: "jira".into(),
-            id: "jira:B-1".into(),
-            number: "B-1".into(),
-            ..Default::default()
-        };
-        let listing = merge_issue_accounts(
-            vec![
-                (
-                    "work".into(),
-                    "linear",
-                    Err(IssueError::PartialList {
-                        issues: vec![a1.clone()],
-                        reason: "page cap",
-                    }),
-                ),
-                ("home".into(), "jira", Ok(vec![b1.clone()])),
-            ],
-            0,
-        )
-        .unwrap();
-
-        assert!(listing.issues.contains(&a1));
-        assert!(listing.issues.contains(&b1));
-        assert!(!listing.complete);
-        assert_eq!(listing.incomplete.len(), 1);
-        assert_eq!(
-            listing.incomplete[0],
-            IssueListGap {
-                account: "work".into(),
-                provider: "linear".into(),
-                kind: "partial".into(),
-                reason: "page cap".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn issues_list_partial_rows_with_a_bad_identity_are_dropped() {
-        use thegn_svc::issue::IssueError;
-
-        let valid = thegn_core::issue::Issue {
-            provider: "linear".into(),
-            id: "linear:A-1".into(),
-            number: "A-1".into(),
-            ..Default::default()
-        };
-        let mismatched = thegn_core::issue::Issue {
-            provider: "linear".into(),
-            id: "jira:B-1".into(),
-            number: "B-1".into(),
-            ..Default::default()
-        };
-        let listing = merge_issue_accounts(
-            vec![(
-                "work".into(),
-                "linear",
-                Err(IssueError::PartialList {
-                    issues: vec![valid.clone(), mismatched],
-                    reason: "page cap",
-                }),
-            )],
-            0,
-        )
-        .unwrap();
-
-        assert_eq!(listing.issues, vec![valid]);
-        assert!(!listing.complete);
-        assert_eq!(listing.incomplete.len(), 1);
-        assert_eq!(listing.incomplete[0].kind, "partial");
-    }
-
-    #[test]
-    fn issues_list_single_partial_account_is_not_an_error() {
-        use thegn_svc::issue::IssueError;
-
-        let issue = thegn_core::issue::Issue {
-            provider: "linear".into(),
-            id: "linear:A-1".into(),
-            number: "A-1".into(),
-            ..Default::default()
-        };
-        let listing = merge_issue_accounts(
-            vec![(
-                "work".into(),
-                "linear",
-                Err(IssueError::PartialList {
-                    issues: vec![issue.clone()],
-                    reason: "page cap",
-                }),
-            )],
-            0,
-        )
-        .unwrap();
-
-        assert_eq!(listing.issues, vec![issue]);
-        assert!(!listing.complete);
-    }
-
-    #[test]
-    fn issues_list_failed_account_is_reported_not_silent() {
-        use thegn_svc::issue::IssueError;
-
-        let issue = thegn_core::issue::Issue {
-            id: "linear:A-1".into(),
-            ..Default::default()
-        };
-        let listing = merge_issue_accounts(
-            vec![
-                ("work".into(), "linear", Ok(vec![issue.clone()])),
-                ("home".into(), "jira", Err(IssueError::Api("401".into()))),
-            ],
-            0,
-        )
-        .unwrap();
-
-        assert_eq!(listing.issues, vec![issue]);
-        assert!(!listing.complete);
-        assert_eq!(listing.incomplete.len(), 1);
-        assert_eq!(listing.incomplete[0].kind, "failed");
-        assert!(listing.incomplete[0].reason.contains("401"));
-    }
-
-    #[test]
-    fn issues_list_all_failed_accounts_still_error() {
-        use thegn_svc::issue::IssueError;
-
-        let result = merge_issue_accounts(
-            vec![
-                ("work".into(), "linear", Err(IssueError::Api("401".into()))),
-                ("home".into(), "jira", Err(IssueError::Api("403".into()))),
-            ],
-            0,
-        );
-
-        match result {
-            Err(ControlError::Internal(error)) => {
-                assert!(
-                    error
-                        .to_string()
-                        .contains("every configured account errored")
-                );
-            }
-            other => panic!("expected all-failed internal error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn issues_list_aggregate_limit_is_reported_as_incomplete() {
-        let the_rows = (1..=120)
-            .map(|index| thegn_core::issue::Issue {
-                provider: "linear".into(),
-                id: format!("linear:THE-{index}"),
-                number: format!("THE-{index}"),
-                ..Default::default()
-            })
-            .collect();
-        let age_rows = (1..=40)
-            .map(|index| thegn_core::issue::Issue {
-                provider: "linear".into(),
-                id: format!("linear:AGE-{index}"),
-                number: format!("AGE-{index}"),
-                ..Default::default()
-            })
-            .collect();
-        let listing = merge_issue_accounts(
-            vec![
-                ("the".into(), "linear", Ok(the_rows)),
-                ("age".into(), "linear", Ok(age_rows)),
-            ],
-            150,
-        )
-        .unwrap();
-
-        assert_eq!(listing.issues.len(), 150);
-        assert!(!listing.complete);
-        assert_eq!(listing.incomplete.len(), 1);
-        assert_eq!(listing.incomplete[0].account, "aggregate");
-        assert!(
-            listing.incomplete[0]
-                .reason
-                .contains("truncated to 150 rows")
-        );
-    }
-
     #[tokio::test]
     async fn issues_account_unknown_is_invalid_argument_without_a_backend_call() {
         let (svc, _rx) = service(0);
@@ -8833,6 +8604,7 @@ mod integration_tests {
                 pages_read: 1,
             }],
             incomplete: vec![],
+            failures: vec![],
             traversal_index: 0,
             buffered: Vec::new(),
         };
@@ -8944,6 +8716,7 @@ mod integration_tests {
                 },
             ],
             incomplete: Vec::new(),
+            failures: Vec::new(),
             traversal_index: 0,
             buffered: Vec::new(),
         };
