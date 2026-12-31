@@ -1,7 +1,7 @@
 use super::{
-    ProvisionOutcome, ProvisionedSandbox, finish_provisioning_with_rollback,
-    host_cache_substituter, nix_egress_hint, provision_guard_for_ensure_result,
-    static_tunnel_refusal,
+    ProvisionOutcome, ProvisionedSandbox, auto_provision_sandbox,
+    finish_provisioning_with_rollback, host_cache_substituter, nix_egress_hint,
+    provision_guard_for_ensure_result, static_tunnel_refusal,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -317,6 +317,223 @@ fn rolled_back_workspace_failure_lets_a_second_run_create_a_new_sandbox() {
         assert!(listed.lock().unwrap().is_empty());
         assert_eq!(journal::read_initial_result("tg-a").unwrap(), None);
     }
+}
+
+/// Record a created attempt for `tg-a` and return the guard that rolls it back.
+fn created_attempt_with_guard(
+    mut ops: impl crate::agent_teardown::SandboxOps + Send + 'static,
+) -> (
+    thegn_core::provision_journal::InitialAttempt,
+    Option<ProvisionedSandbox>,
+) {
+    use thegn_core::provision_journal::{self as journal, InitialAttempt, InitialPhase};
+
+    let mut attempt = InitialAttempt::create_intent("/wt/a", "dev", "tg-a", "sprites", "acct");
+    attempt.object = Some("tg-a".to_string());
+    attempt.advance(InitialPhase::Created);
+    journal::write_initial("tg-a", &attempt).unwrap();
+    let guard = provision_guard_for_ensure_result(
+        true,
+        "tg-a".to_string(),
+        Box::new(move |name| {
+            crate::agent_teardown::destroy_and_clear_markers(
+                Some(&mut ops),
+                "sprites",
+                "/wt/a",
+                name,
+                &mut std::time::Instant::now,
+                &mut |_| {},
+            )
+            .map_err(anyhow::Error::msg)
+        }),
+    );
+    (attempt, guard)
+}
+
+/// A provider that refuses every destroy.
+struct RefusesDestroy;
+
+impl crate::agent_teardown::SandboxOps for RefusesDestroy {
+    fn destroy(&mut self, _name: &str) -> Result<(), String> {
+        Err("provider unavailable".to_string())
+    }
+
+    fn inventory(&mut self) -> anyhow::Result<thegn_svc::provider::InventoryReport> {
+        panic!("a refused destroy is never confirmed")
+    }
+}
+
+#[test]
+fn failed_rollback_destroy_keeps_the_initial_attempt() {
+    use thegn_core::provision_journal as journal;
+
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (attempt, guard) = created_attempt_with_guard(RefusesDestroy);
+    let Err(error) =
+        finish_provisioning_with_rollback(Err(anyhow::anyhow!("Prepare workspace failed")), guard)
+    else {
+        panic!("failed provisioning remains an error");
+    };
+    assert!(
+        format!("{error:#}").contains("could not be destroyed"),
+        "{error:#}"
+    );
+    assert_eq!(journal::read_initial_result("tg-a").unwrap(), Some(attempt));
+}
+
+#[test]
+fn dropped_guard_clears_the_attempt_only_when_its_destroy_succeeds() {
+    use thegn_core::provision_journal as journal;
+
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let (attempt, guard) = created_attempt_with_guard(RefusesDestroy);
+    drop(guard);
+    assert_eq!(journal::read_initial_result("tg-a").unwrap(), Some(attempt));
+
+    let listed = Arc::new(Mutex::new(vec!["tg-a".to_string()]));
+    let (_, guard) = created_attempt_with_guard(ListedSandboxes(Arc::clone(&listed)));
+    drop(guard);
+    assert!(listed.lock().unwrap().is_empty());
+    assert_eq!(journal::read_initial_result("tg-a").unwrap(), None);
+}
+
+/// What the fake Daytona API holds and what it was asked to do.
+#[derive(Default)]
+struct FakeDaytona {
+    listed: Vec<String>,
+    creates: usize,
+    deletes: usize,
+    refuse_delete: bool,
+}
+
+impl FakeDaytona {
+    /// Answer one request: the status line's code and the JSON body.
+    fn answer(&mut self, request_line: &str) -> (&'static str, String) {
+        let row = |id: &String| {
+            serde_json::json!({"id": id, "labels": {"thegn.name": "sbx-test"}}).to_string()
+        };
+        if request_line.starts_with("POST /sandbox ") {
+            self.creates += 1;
+            let id = format!("server-id-{}", self.creates);
+            let body = row(&id);
+            self.listed.push(id);
+            ("200 OK", body)
+        } else if request_line.starts_with("GET /sandbox ") {
+            let rows: Vec<String> = self.listed.iter().map(row).collect();
+            ("200 OK", format!("[{}]", rows.join(",")))
+        } else if let Some(rest) = request_line.strip_prefix("DELETE /sandbox/") {
+            self.deletes += 1;
+            if self.refuse_delete {
+                return ("500 Internal Server Error", String::new());
+            }
+            let id = rest.split(' ').next().unwrap_or_default();
+            self.listed.retain(|listed| listed != id);
+            ("200 OK", String::new())
+        } else {
+            ("404 Not Found", String::new())
+        }
+    }
+}
+
+/// Serve `state` on a loopback port until the test process ends.
+fn serve_fake_daytona(state: Arc<Mutex<FakeDaytona>>) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut length = 0_usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                let header = header.trim().to_ascii_lowercase();
+                if header.is_empty() {
+                    break;
+                }
+                if let Some(value) = header.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let (status, body) = state.lock().unwrap().answer(&request_line);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    base
+}
+
+/// Warm-on-open through the real provider client. The server-assigned id is not
+/// the sandbox name, so the open fails right after the create is recorded.
+#[test]
+fn failed_warm_on_open_clears_the_attempt_only_when_its_rollback_succeeds() {
+    use thegn_core::config::{Config, EnvConfig, PlacementMode};
+    use thegn_core::provision_journal::{self as journal, InitialPhase};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = thegn_core::testenv::IsolatedState::with_env(&[(
+        "TG_TEST_DAYTONA_WARM_TOKEN",
+        "test-token",
+    )]);
+    let fake = Arc::new(Mutex::new(FakeDaytona::default()));
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().to_string_lossy().into_owned();
+    thegn_core::db::Db::open()
+        .unwrap()
+        .put_worktree("app/wt", &worktree, &worktree, "main", None, None)
+        .unwrap();
+    let cfg = Config {
+        env: [(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: EnvProviderConfig {
+                    api_version: None,
+                    provider: "daytona".into(),
+                    api_base: serve_fake_daytona(Arc::clone(&fake)),
+                    api_key_env: "TG_TEST_DAYTONA_WARM_TOKEN".into(),
+                    auto_provision: true,
+                    id: "sbx-test".into(),
+                    ..EnvProviderConfig::default()
+                },
+                ..EnvConfig::default()
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+    let open = || match auto_provision_sandbox(&cfg, "cloud", &worktree) {
+        Ok(_) => panic!("the open must fail"),
+        Err(error) => format!("{error:#}"),
+    };
+
+    for run in 1..=2 {
+        let error = open();
+        assert!(error.contains("cannot be addressed as sandbox"), "{error}");
+        let fake = fake.lock().unwrap();
+        assert_eq!((fake.creates, fake.deletes), (run, run));
+        assert!(fake.listed.is_empty());
+        assert_eq!(journal::read_initial_result("sbx-test").unwrap(), None);
+    }
+
+    fake.lock().unwrap().refuse_delete = true;
+    let error = open();
+    assert!(error.contains("cannot be addressed as sandbox"), "{error}");
+    let kept = journal::read_initial_result("sbx-test")
+        .unwrap()
+        .expect("a failed rollback keeps the attempt");
+    assert_eq!(kept.phase, InitialPhase::Created);
+    let error = open();
+    assert!(error.contains("provider object is unverified"), "{error}");
+    assert_eq!(fake.lock().unwrap().creates, 3);
 }
 
 #[test]

@@ -205,9 +205,7 @@ pub fn destroy_provider_sandbox_with(
     // back into the pool (restore-in-place, row → `ready`) instead of destroyed.
     let disposition = crate::lifecycle::recycle_claimed_on_delete(cfg, env_name, &name);
     if disposition == crate::lifecycle::DeleteRecycle::Recycled {
-        if let Err(error) = thegn_core::provision_journal::clear(&name) {
-            tracing::debug!(target: "thegn::provider", sandbox = %name, %error, "could not clear deferred provision journal");
-        }
+        clear_recycled_journals(&name);
         thegn_core::msg::info(&format!("recycled spare {name} into the pool on delete"));
         return Ok(Teardown::Recycled { name });
     }
@@ -242,11 +240,20 @@ fn clear_vercel_pull_marker(provider: &str, name: &str) {
     }
 }
 
-/// Drop the initial-provision attempt of a sandbox that is confirmed gone. A
-/// leftover attempt refuses every later provision of the same name.
+/// Drop both provision records of a spare that was restored and returned to the
+/// pool. They name the deleted worktree, so the next claim would be refused.
+fn clear_recycled_journals(name: &str) {
+    if let Err(error) = thegn_core::provision_journal::clear(name) {
+        tracing::debug!(target: "thegn::provider", sandbox = %name, %error, "could not clear deferred provision journal");
+    }
+    clear_initial_attempt(name);
+}
+
+/// Drop the initial-provision attempt of a sandbox that is confirmed gone or
+/// recycled. A leftover attempt refuses every later provision of the same name.
 pub(crate) fn clear_initial_attempt(name: &str) {
     if let Err(error) = thegn_core::provision_journal::clear_initial(name) {
-        tracing::warn!(target: "thegn::provider", sandbox = %name, %error, "could not clear the initial provision attempt of a destroyed sandbox");
+        tracing::warn!(target: "thegn::provider", sandbox = %name, %error, "could not clear the initial provision attempt of a destroyed or recycled sandbox");
     }
 }
 
@@ -1130,6 +1137,23 @@ mod tests {
         let mut confirmed = FakeOps::default();
         assert_eq!(destroy(Some(&mut confirmed), &clock), Ok(()));
         assert_eq!(journal::read_initial_result("tg-a").unwrap(), None);
+    }
+
+    #[test]
+    fn recycling_a_spare_clears_both_provision_records() {
+        use thegn_core::provision_journal::{self as journal, InitialAttempt, InitialPhase};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let mut attempt = InitialAttempt::create_intent("/wt/a", "dev", "tg-a", "sprites", "acct");
+        attempt.object = Some("tg-a".into());
+        attempt.advance(InitialPhase::Created);
+        journal::write_initial("tg-a", &attempt).unwrap();
+        journal::write("tg-a", &journal::Journal::pending("/wt/a", "dev")).unwrap();
+
+        clear_recycled_journals("tg-a");
+
+        assert_eq!(journal::read_initial_result("tg-a").unwrap(), None);
+        assert!(journal::read("tg-a").is_none());
     }
 
     #[test]
