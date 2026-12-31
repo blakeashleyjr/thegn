@@ -3,10 +3,13 @@
 
 use std::sync::Arc;
 
-use super::provider_tests::{FakeApi, NAME, provider, tagged, view};
+use super::provider_tests::{CreateFault, FakeApi, NAME, ledger_record, provider, tagged, view};
 use super::*;
 use crate::provider::Provider;
 use crate::provider_conformance::{Fixture, suite};
+
+const MISSING: &str = "tg-vercel-missing";
+const PAGE_2: &str = "tgconf-page-2";
 
 #[tokio::test]
 async fn vercel_passes_the_conformance_suite() {
@@ -36,9 +39,18 @@ async fn vercel_passes_the_conformance_suite() {
     let policies = fake.clone();
     let hold_fake = fake.clone();
     let ledger_path = ledger.path().to_path_buf();
+    let (refusal, refused) = (fake.clone(), fake.clone());
+    let (partial, partial_fired, partial_held) = (fake.clone(), fake.clone(), fake.clone());
+    let (missing, paging) = (fake.clone(), fake.clone());
+    let (expiry, expired) = (fake.clone(), fake.clone());
+    let missing_ledger = ledger.path().to_path_buf();
+    let page_rows = [
+        tagged("tg-vercel-page-1", &controller),
+        tagged("tg-vercel-page-2", &controller),
+    ];
     let fx = Fixture {
         created: NAME.into(),
-        missing: "tg-vercel-missing".into(),
+        missing: MISSING.into(),
         foreign: Some("tg-vercel-foreign".into()),
         supports_run: true,
         run_expect: (0, "ok"),
@@ -91,27 +103,55 @@ async fn vercel_passes_the_conformance_suite() {
                 .is_some_and(|domains| domains.iter().any(|domain| domain.as_str() == Some("*")));
             Some(mode == Some("allow-all") || wildcard)
         })),
-        create_refusal: None,
-        create_refusal_fired: None,
-        partial_create: None,
-        partial_create_fired: None,
-        partial_create_materialized: None,
-        missing_delete: None,
-        paginated_list: None,
-        expired_auth: None,
+        create_refusal: Some(Box::new(move |on| {
+            *refusal.create_fault.lock().unwrap() = on.then_some(CreateFault::Refused);
+        })),
+        create_refusal_fired: Some(Box::new(move || {
+            let served = refused.create_faults_served.lock().unwrap();
+            served.contains(&(CreateFault::Refused, false))
+        })),
+        partial_create: Some(Box::new(move |on| {
+            *partial.create_fault.lock().unwrap() = on.then_some(CreateFault::LandsThenFails);
+        })),
+        partial_create_fired: Some(Box::new(move || {
+            let served = partial_fired.create_faults_served.lock().unwrap();
+            served
+                .iter()
+                .any(|(fault, _)| *fault == CreateFault::LandsThenFails)
+        })),
+        partial_create_materialized: Some(Box::new(move || {
+            let served = partial_held.create_faults_served.lock().unwrap();
+            served.contains(&(CreateFault::LandsThenFails, true))
+        })),
+        // Vercel learns a sandbox is gone from the GET before the DELETE. A
+        // stale record of ours makes the first destroy finish the cleanup too.
+        missing_delete: Some(Box::new(move |on| {
+            if on {
+                registry::write_at(&missing_ledger, &ledger_record(MISSING, "ready")).unwrap();
+                missing.calls.lock().unwrap().clear();
+            }
+            missing.calls().contains(&format!("get {MISSING}"))
+        })),
+        paginated_list: Some(Box::new(move |on| {
+            let mut pages = paging.pages.lock().unwrap();
+            pages.clear();
+            if on {
+                pages.push_back((vec![page_rows[0].clone()], Some(PAGE_2.to_string())));
+                pages.push_back((vec![page_rows[1].clone()], None));
+            }
+            let names = page_rows.iter().map(|row| row.name.clone()).collect();
+            (names, paging.count("list"))
+        })),
+        expired_auth: Some(Box::new(move |on| {
+            *expiry.list_unauthorized.lock().unwrap() = on;
+        })),
+        expired_auth_fired: Some(Box::new(move || *expired.lists_refused.lock().unwrap() > 0)),
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
-        vec![
-            "conformance_delete_missing_is_ok",
-            "conformance_create_refusal_leaves_no_inventory",
-            "conformance_create_partial_leaves_no_inventory",
-            "conformance_list_paginates_all",
-            "conformance_auth_expired_surfaces_typed_error",
-            "exec_without_exit_fails",
-        ],
+        vec!["exec_without_exit_fails"],
         "{report:?}"
     );
     assert!(
@@ -121,6 +161,11 @@ async fn vercel_passes_the_conformance_suite() {
                 .contains(&"unfinished_listing_is_never_complete")
             && report.passed.contains(&"egress_never_widens")
             && report.passed.contains(&"destroy_keeps_record_until_gone"),
+        "{report:?}"
+    );
+    // The second page was asked for with the first page's cursor.
+    assert!(
+        fake.calls().contains(&format!("list {PAGE_2}")),
         "{report:?}"
     );
     assert!(fake.count("stop") >= 1, "{report:?}");

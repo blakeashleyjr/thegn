@@ -45,7 +45,19 @@ struct State {
     unfinished: bool,
     wakes: usize,
     policies: HashMap<String, String>,
+    refuse_create: bool,
+    creates_refused: usize,
+    /// DELETEs answered 404.
+    deletes_missing: usize,
+    paginate: bool,
+    /// Listing pages served while `paginate` was armed.
+    pages: usize,
+    expire_auth: bool,
+    auth_refused: usize,
 }
+
+/// The continuation token the paginated listing hands out for its second page.
+const PAGE_2: &str = "tgconf-page-2";
 
 struct Fake {
     base_url: String,
@@ -126,15 +138,55 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, ledger_file: &std::path::
         exec_websocket(stream, &headers, drop_exit);
         return;
     }
+    let auth_expired = {
+        let mut st = state.lock().unwrap();
+        st.auth_refused += usize::from(st.expire_auth);
+        st.expire_auth
+    };
     let (status, resp): (&str, Vec<u8>) = match (method.as_str(), path.as_str()) {
+        _ if auth_expired => ("401 Unauthorized", b"unauthorized".to_vec()),
         ("POST", "/v1/sprites") => {
             let mut st = state.lock().unwrap();
-            st.ledger_at_create = Some(ledger_file.exists());
-            st.sprites.insert(NAME.into());
-            (
-                "200 OK",
-                format!(r#"{{"id":"sprite-1","name":"{NAME}","status":"cold"}}"#).into_bytes(),
-            )
+            if st.refuse_create {
+                st.creates_refused += 1;
+                ("422 Unprocessable Entity", b"refused".to_vec())
+            } else {
+                st.ledger_at_create = Some(ledger_file.exists());
+                st.sprites.insert(NAME.into());
+                (
+                    "200 OK",
+                    format!(r#"{{"id":"sprite-1","name":"{NAME}","status":"cold"}}"#).into_bytes(),
+                )
+            }
+        }
+        ("GET", "/v1/sprites") if state.lock().unwrap().paginate => {
+            let mut st = state.lock().unwrap();
+            let row = |n: &String| format!(r#"{{"id":"id-{n}","name":"{n}","status":"warm"}}"#);
+            // One row on the first page, the rest behind its token.
+            match target.split_once("continuation_token=") {
+                None => {
+                    st.pages += 1;
+                    let rows: Vec<String> = st.sprites.iter().take(1).map(row).collect();
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"sprites":[{}],"has_more":true,"next_continuation_token":"{PAGE_2}"}}"#,
+                            rows.join(",")
+                        )
+                        .into_bytes(),
+                    )
+                }
+                Some((_, PAGE_2)) => {
+                    st.pages += 1;
+                    let rows: Vec<String> = st.sprites.iter().skip(1).map(row).collect();
+                    (
+                        "200 OK",
+                        format!(r#"{{"sprites":[{}],"has_more":false}}"#, rows.join(","))
+                            .into_bytes(),
+                    )
+                }
+                Some(_) => ("400 Bad Request", b"unknown token".to_vec()),
+            }
         }
         ("GET", "/v1/sprites") => {
             let st = state.lock().unwrap();
@@ -182,6 +234,7 @@ fn handle(mut stream: TcpStream, state: &Mutex<State>, ledger_file: &std::path::
             if st.held.contains(&name) || st.sprites.remove(&name) {
                 ("204 No Content", Vec::new())
             } else {
+                st.deletes_missing += 1;
                 ("404 Not Found", b"missing".to_vec())
             }
         }
@@ -282,6 +335,9 @@ async fn sprites_passes_the_conformance_suite() {
     let drop_exit = fake.state.clone();
     let unfinished_listing = fake.state.clone();
     let policies = fake.state.clone();
+    let (refusal, refused) = (fake.state.clone(), fake.state.clone());
+    let (missing, paging) = (fake.state.clone(), fake.state.clone());
+    let (expiry, expired) = (fake.state.clone(), fake.state.clone());
     let ledger_dir = ledger.path().to_path_buf();
     let fx = Fixture {
         created: NAME.into(),
@@ -335,25 +391,41 @@ async fn sprites_passes_the_conformance_suite() {
                     && rule.get("action").and_then(serde_json::Value::as_str) == Some("deny")
             }))
         })),
-        create_refusal: None,
-        create_refusal_fired: None,
+        create_refusal: Some(Box::new(move |on| {
+            refusal.lock().unwrap().refuse_create = on;
+        })),
+        create_refusal_fired: Some(Box::new(move || {
+            refused.lock().unwrap().creates_refused > 0
+        })),
+        // Kept skip: a Sprites create is one POST with no cleanup by design; an ambiguous failure keeps the sprite and its record for the reaper.
         partial_create: None,
         partial_create_fired: None,
         partial_create_materialized: None,
-        missing_delete: None,
-        paginated_list: None,
-        expired_auth: None,
+        // MISSING has a stale record, so the provider sends the DELETE and the
+        // fake answers 404 on its own; arming only restarts the count.
+        missing_delete: Some(Box::new(move |on| {
+            let mut state = missing.lock().unwrap();
+            if on {
+                state.deletes_missing = 0;
+            }
+            state.deletes_missing > 0
+        })),
+        paginated_list: Some(Box::new(move |on| {
+            let mut state = paging.lock().unwrap();
+            state.paginate = on;
+            (state.sprites.iter().cloned().collect(), state.pages)
+        })),
+        expired_auth: Some(Box::new(move |on| {
+            expiry.lock().unwrap().expire_auth = on;
+        })),
+        expired_auth_fired: Some(Box::new(move || expired.lock().unwrap().auth_refused > 0)),
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
-            "conformance_delete_missing_is_ok",
-            "conformance_create_refusal_leaves_no_inventory",
             "conformance_create_partial_leaves_no_inventory",
-            "conformance_list_paginates_all",
-            "conformance_auth_expired_surfaces_typed_error",
             "stopped_run_is_retried_once",
             "create_respects_cap",
             "stop_resume_round_trip"
@@ -578,6 +650,7 @@ async fn fly_passes_the_conformance_suite() {
         missing_delete: None,
         paginated_list: None,
         expired_auth: None,
+        expired_auth_fired: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -723,6 +796,7 @@ async fn vps_passes_the_conformance_suite() {
         missing_delete: None,
         paginated_list: None,
         expired_auth: None,
+        expired_auth_fired: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();

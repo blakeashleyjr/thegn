@@ -114,7 +114,8 @@ pub struct Fixture {
     pub partial_create: Option<PartialCreate>,
     /// True only after the fake materialized a resource and returned its injected error.
     pub partial_create_fired: Option<FaultProbe>,
-    /// Whether the fake still has the resource after an injected partial create.
+    /// Whether the fake held the resource when it failed the injected partial
+    /// create (the provider may have removed it before `create` returned).
     pub partial_create_materialized: Option<FaultProbe>,
     /// Backs an explicit missing-delete response for the configured provider path.
     pub missing_delete: Option<MissingDelete>,
@@ -122,6 +123,8 @@ pub struct Fixture {
     pub paginated_list: Option<PaginatedList>,
     /// Arms an HTTP 401 from lifecycle calls; `None` skips the typed-error case.
     pub expired_auth: Option<Switch>,
+    /// True only after the fake refused a call with its injected HTTP 401.
+    pub expired_auth_fired: Option<FaultProbe>,
 }
 
 /// The outcome of one suite run, case by case.
@@ -373,6 +376,10 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
             arm(true);
             let result = p.inventory().await;
             arm(false);
+            ensure(
+                fx.expired_auth_fired.as_ref().is_some_and(|probe| probe()),
+                || "the fake did not fire its auth refusal".into(),
+            )?;
             match result {
                 Err(error)
                     if error

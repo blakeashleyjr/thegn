@@ -7,12 +7,29 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::provider::{ExecSpec, ProviderFiles};
 
+/// A create failure [`FakeApi`] injects while armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CreateFault {
+    /// A definite 400: nothing was created.
+    Refused,
+    /// The sandbox exists, but the answer is a 503.
+    LandsThenFails,
+}
+
 /// One scripted control plane. Every call is recorded as `"<op> <arg>"`.
 #[derive(Default)]
 pub(super) struct FakeApi {
     pub(super) calls: Mutex<Vec<String>>,
     /// The create outcome (`Err(text)` renders as an anyhow error).
     pub(super) create: Mutex<Option<std::result::Result<SandboxView, String>>>,
+    /// While set, every create fails this way instead of using `create`.
+    pub(super) create_fault: Mutex<Option<CreateFault>>,
+    /// The injected create failures served, with whether the sandbox existed.
+    pub(super) create_faults_served: Mutex<Vec<(CreateFault, bool)>>,
+    /// While set, `list_page` answers HTTP 401.
+    pub(super) list_unauthorized: Mutex<bool>,
+    /// How many listings were refused with that 401.
+    pub(super) lists_refused: Mutex<usize>,
     /// `get` answers, consumed front to back; the last one repeats.
     pub(super) gets: Mutex<VecDeque<Option<SandboxView>>>,
     /// The resume (`get … resume=true`) answer.
@@ -103,6 +120,28 @@ impl Api for FakeApi {
                 *self.ledger_seen.lock().unwrap() = Some(path.exists());
             }
             self.bodies.lock().unwrap().push(body.clone());
+            let fault = *self.create_fault.lock().unwrap();
+            if let Some(fault) = fault {
+                if fault == CreateFault::LandsThenFails
+                    && let Some(Ok(view)) = self.create.lock().unwrap().clone()
+                {
+                    self.by_name.lock().unwrap().insert(view.name.clone(), view);
+                }
+                let name = body["name"].as_str().unwrap_or_default();
+                let exists = self.by_name.lock().unwrap().contains_key(name);
+                self.create_faults_served
+                    .lock()
+                    .unwrap()
+                    .push((fault, exists));
+                return Err(match fault {
+                    CreateFault::Refused => {
+                        anyhow!("vercel: create sandbox returned HTTP 400: refused")
+                    }
+                    CreateFault::LandsThenFails => {
+                        anyhow!("vercel: create sandbox returned HTTP 503")
+                    }
+                });
+            }
             match self.create.lock().unwrap().clone() {
                 Some(Ok(view)) => {
                     self.policies
@@ -175,6 +214,14 @@ impl Api for FakeApi {
     ) -> BoxFuture<'a, Result<(Vec<SandboxView>, Option<String>)>> {
         Box::pin(async move {
             self.record(format!("list {}", cursor.unwrap_or("-")));
+            if *self.list_unauthorized.lock().unwrap() {
+                *self.lists_refused.lock().unwrap() += 1;
+                return Err(crate::provider::lifecycle_status_error(
+                    "vercel",
+                    "list sandboxes",
+                    reqwest::StatusCode::UNAUTHORIZED,
+                ));
+            }
             if let Some(page) = self.pages.lock().unwrap().pop_front() {
                 return Ok(page);
             }
@@ -608,7 +655,7 @@ pub(super) fn tagged(name: &str, controller: &str) -> SandboxView {
     }
 }
 
-fn ledger_record(name: &str, state: &str) -> registry::VpsRecord {
+pub(super) fn ledger_record(name: &str, state: &str) -> registry::VpsRecord {
     registry::VpsRecord {
         name: name.into(),
         provider: LEDGER_PROVIDER.into(),
