@@ -1502,8 +1502,9 @@ pub trait ControlApi: Send + Sync + 'static {
 
     /// Cached PR status, one row per worktree with a `pr_cache` entry (the
     /// `pr.status` verb). A cache read — the forge is the source of truth;
-    /// each row's `fetched_at` carries its staleness.
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<PrStatusRow>>>;
+    /// each row's `fetched_at` carries its staleness. Rows that do not parse
+    /// are left out and counted in `skipped`.
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<PrStatusReply>>;
 
     /// The TUI's persisted PR queue for one repository, joined with cached PR
     /// status for title, author and check counts. Disabled queues are empty

@@ -4538,7 +4538,18 @@ pub(super) async fn pr_status(State(state): State<ControlState>, headers: Header
         return r;
     }
     match state.api.pr_status().await {
-        Ok(rows) => axum::Json(json!({ "prs": rows })).into_response(),
+        Ok(reply) => {
+            // Logged here, not in the service: the views re-read the same
+            // cache on every rebuild and would repeat the warning.
+            if let Some(skipped) = reply.skipped {
+                tracing::warn!(
+                    target: "thegn::control",
+                    skipped,
+                    "pr.status left out cached rows that could not be parsed"
+                );
+            }
+            axum::Json(reply).into_response()
+        }
         Err(e) => e.into_response(),
     }
 }

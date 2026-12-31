@@ -32,6 +32,8 @@ pub(in crate::control) struct FakeApi {
     pub(super) suppress_pairing_frames: std::sync::atomic::AtomicBool,
     pub(super) attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::control::EventFrame>>>,
     pub(super) events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
+    /// The `skipped` count `pr_status` answers (none by default).
+    pub(super) pr_skipped: Mutex<Option<u32>>,
     /// What `list_sessions` answers (empty by default).
     pub(super) sessions: Mutex<Vec<SessionInfo>>,
     /// Canned `overview.get` reply; absent keeps the trait's 501 behavior.
@@ -1368,19 +1370,23 @@ impl ControlApi for FakeApi {
         self.record("merge_list");
         Box::pin(async { Ok(vec![]) })
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<crate::control::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<crate::control::PrStatusReply>> {
         self.record("pr_status");
-        Box::pin(async {
-            Ok(vec![crate::control::PrStatusRow {
-                worktree: "/w".into(),
-                branch: "feature-x".into(),
-                number: 42,
-                title: "a change".into(),
-                state: "OPEN".into(),
-                url: "https://forge/pr/42".into(),
-                is_draft: false,
-                fetched_at: 1,
-            }])
+        let skipped = *self.pr_skipped.lock().unwrap();
+        Box::pin(async move {
+            Ok(crate::control::PrStatusReply {
+                prs: vec![crate::control::PrStatusRow {
+                    worktree: "/w".into(),
+                    branch: "feature-x".into(),
+                    number: 42,
+                    title: "a change".into(),
+                    state: "OPEN".into(),
+                    url: "https://forge/pr/42".into(),
+                    is_draft: false,
+                    fetched_at: 1,
+                }],
+                skipped,
+            })
         })
     }
     fn mcp_proxy_status(&self) -> BoxFuture<'_, ControlResult<crate::control::McpProxyStatus>> {
@@ -1688,7 +1694,7 @@ impl ControlApi for FixtureLinearApi {
     ) -> BoxFuture<'a, ControlResult<String>> {
         panic!("unexpected git_commit")
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<crate::control::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<crate::control::PrStatusReply>> {
         panic!("unexpected pr_status")
     }
     fn notify_push(&self, _note: crate::control::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
@@ -1834,7 +1840,7 @@ impl ControlApi for PluginsStatusApi {
     ) -> BoxFuture<'a, ControlResult<String>> {
         panic!("unexpected git_commit")
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<crate::control::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<crate::control::PrStatusReply>> {
         panic!("unexpected pr_status")
     }
     fn notify_push(&self, _note: crate::control::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {
@@ -1984,7 +1990,7 @@ impl ControlApi for SplitApi {
     ) -> BoxFuture<'a, ControlResult<String>> {
         panic!("unexpected git_commit")
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<crate::control::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<crate::control::PrStatusReply>> {
         panic!("unexpected pr_status")
     }
     fn notify_push(&self, _note: crate::control::PushedNote) -> BoxFuture<'_, ControlResult<i64>> {

@@ -708,7 +708,12 @@ views MUST require only `read`.
 
 ### Requirement: PR status and notification push are control verbs
 
-The control API SHALL expose `pr.status` (a read-only projection of the cached per-worktree PR state) and `notify.push` (insert a notification through the same store and routing rules as in-process producers) on HTTP and the typed client, with wire types published in the control schema.
+The control API SHALL expose `pr.status` (a read-only projection of the cached per-worktree PR state) and `notify.push` (insert a notification through the same store and routing rules as in-process producers) on HTTP and the typed client, with wire types published in the control schema. A cached PR row that cannot be parsed SHALL be left out of the `pr.status` reply without failing the call; the reply SHALL then carry the number of rows left out as `skipped`, and the daemon SHALL log one warning with that count per request. `skipped` SHALL be absent when no row was left out.
+
+#### Scenario: A cached PR row cannot be parsed
+
+- **WHEN** a client reads `pr.status` while the cache holds one valid row and one that does not parse
+- **THEN** the reply lists the valid row and carries `skipped: 1`
 
 #### Scenario: A script pushes a notification
 

@@ -178,6 +178,10 @@ pub struct PrStatusRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PrStatusReply {
     pub prs: Vec<PrStatusRow>,
+    /// Cached rows left out of `prs` because they could not be parsed. Absent
+    /// when zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<u32>,
 }
 
 /// Cached CI run history projected through the control plane. `runs` is kept

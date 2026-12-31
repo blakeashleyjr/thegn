@@ -1755,7 +1755,7 @@ impl ControlClient {
     }
 
     /// `GET /v1/pr/status` — cached PR status, one row per worktree with a
-    /// `pr_cache` entry.
+    /// `pr_cache` entry, plus the count of cached rows the daemon left out.
     ///
     /// # Errors
     ///
@@ -1763,9 +1763,9 @@ impl ControlClient {
     /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `prs` array or it
     /// does not decode.
-    pub async fn pr_status(&self) -> Result<Vec<super::PrStatusRow>> {
-        let mut v = self.request_long("GET", "/v1/pr/status", None).await?;
-        Ok(serde_json::from_value(take_required_array(&mut v, "prs")?)?)
+    pub async fn pr_status(&self) -> Result<super::PrStatusReply> {
+        let v = self.request_long("GET", "/v1/pr/status", None).await?;
+        Ok(serde_json::from_value(v)?)
     }
 
     /// `GET /v1/ci/runs` — cache-first CI run history for a worktree.

@@ -25,7 +25,7 @@ fn cache_knows_a_pr(rows: &[thegn_svc::control::PrStatusRow], worktree: &str) ->
 pub(crate) async fn build(svc: &std::sync::Arc<DaemonService>, path: &str) -> Built {
     use thegn_svc::control::ControlApi as _;
     match svc.pr_status().await {
-        Ok(rows) if cache_knows_a_pr(&rows, path) => {}
+        Ok(reply) if cache_knows_a_pr(&reply.prs, path) => {}
         Ok(_) => return Built::Gone,
         Err(_) => return Built::Failed,
     }

@@ -290,7 +290,9 @@ async fn pr_status_projects_the_cache_and_skips_garbage_rows() {
         .unwrap();
         db.put_pr_cache("/w/b", "feat-b", "not json").unwrap();
     }
-    let rows = svc.pr_status().await.unwrap();
+    let reply = svc.pr_status().await.unwrap();
+    assert_eq!(reply.skipped, Some(1));
+    let rows = reply.prs;
     assert_eq!(rows.len(), 1, "the unparseable row is skipped");
     let r = &rows[0];
     assert_eq!(r.worktree, "/w/a");

@@ -225,7 +225,7 @@ impl ControlApi for MockApi {
     fn git_commit<'a>(&'a self, _w: &'a str, _m: &'a str) -> BoxFuture<'a, ControlResult<String>> {
         unimplemented()
     }
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<thegn_svc::control::PrStatusReply>> {
         unimplemented()
     }
     fn notify_push(

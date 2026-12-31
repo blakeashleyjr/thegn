@@ -24,6 +24,7 @@ async fn pr_status_and_notify_push_route_to_the_api() {
         .await
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("skipped").is_none(), "a clean reply is unchanged");
     let rows: Vec<crate::control::PrStatusRow> = serde_json::from_value(v["prs"].clone()).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].number, 42);
@@ -52,6 +53,69 @@ async fn pr_status_and_notify_push_route_to_the_api() {
         r.api.calls(),
         vec!["pr_status".to_string(), "notify_push".to_string()]
     );
+}
+
+/// Rows the daemon left out reach the caller as `skipped`, and the request logs
+/// one warning with the count. A clean reply has neither.
+#[tokio::test]
+async fn pr_status_reports_and_logs_skipped_rows() {
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let capture = Capture::default();
+    // A second live dispatcher stops tracing from caching a "never" interest
+    // that another test thread computed for the callsite.
+    let _keep_multi = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish(),
+    );
+    tracing::callsite::rebuild_interest_cache();
+
+    let r = rig(false);
+    let read = token(&r, "read");
+    for (skipped, warnings) in [(None, 0), (Some(2), 1)] {
+        *r.api.pr_skipped.lock().unwrap() = skipped;
+        capture.0.lock().unwrap().clear();
+        let req = Request::builder()
+            .uri("/v1/pr/status")
+            .header("authorization", format!("Bearer {read}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = router(r.state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["prs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            v.get("skipped"),
+            skipped.map(|n: u32| serde_json::json!(n)).as_ref()
+        );
+
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("pr.status left out").count(), warnings, "{log}");
+        assert_eq!(log.contains("skipped=2"), skipped.is_some(), "{log}");
+    }
 }
 
 /// The push inbox admits `actions.invoke` at Write scope, but dispatches as

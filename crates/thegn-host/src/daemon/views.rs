@@ -2428,7 +2428,7 @@ async fn build_sidebar(svc: &Arc<DaemonService>) -> Built {
         }
     };
     let pr_rows = match svc.pr_status().await {
-        Ok(rows) => rows,
+        Ok(reply) => reply.prs,
         Err(error) => return build_failed(&TopicId::Sidebar, &error),
     };
     let cache_paths: Vec<String> = rows.iter().map(|row| row.worktree.clone()).collect();
@@ -2765,7 +2765,8 @@ async fn build_panel(svc: &Arc<DaemonService>, path: &str, section: PanelSection
             }),
         },
         PanelSection::Pr => match svc.pr_status().await {
-            Ok(rows) => match rows
+            Ok(reply) => match reply
+                .prs
                 .into_iter()
                 .find(|row| gate_key(&row.worktree) == gate_key(path))
             {

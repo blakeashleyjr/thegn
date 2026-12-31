@@ -1280,8 +1280,8 @@ async fn fetch_state(
         }
         "pr.status" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
-            let rows = c.pr_status().await.map_err(|e| e.to_string())?;
-            Ok(json!({ "prs": rows }))
+            let reply = c.pr_status().await.map_err(|e| e.to_string())?;
+            Ok(json!(reply))
         }
         "leases.list" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;

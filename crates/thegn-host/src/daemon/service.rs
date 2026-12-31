@@ -4577,7 +4577,7 @@ impl ControlApi for DaemonService {
     /// source of truth; `fetched_at` carries each row's staleness. Rows whose
     /// JSON no longer parses are skipped, not errors: a cache read must never
     /// fail on one stale entry.
-    fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::PrStatusRow>>> {
+    fn pr_status(&self) -> BoxFuture<'_, ControlResult<thegn_svc::control::PrStatusReply>> {
         Box::pin(async move {
             let rows = self
                 .with_db(|db| {
@@ -4585,7 +4585,8 @@ impl ControlApi for DaemonService {
                     db.list_pr_cache()
                 })
                 .await?;
-            Ok(rows
+            let cached = rows.len();
+            let prs: Vec<_> = rows
                 .into_iter()
                 .filter_map(|(worktree, json, fetched_at)| {
                     let st: thegn_core::forge::model::PrStatus =
@@ -4601,7 +4602,12 @@ impl ControlApi for DaemonService {
                         fetched_at,
                     })
                 })
-                .collect())
+                .collect();
+            let skipped = u32::try_from(cached - prs.len()).unwrap_or(u32::MAX);
+            Ok(thegn_svc::control::PrStatusReply {
+                prs,
+                skipped: (skipped > 0).then_some(skipped),
+            })
         })
     }
 
@@ -14214,7 +14220,9 @@ esac
             .unwrap();
             db.put_pr_cache("/w/b", "feat-b", "not json").unwrap();
         }
-        let rows = svc.pr_status().await.unwrap();
+        let reply = svc.pr_status().await.unwrap();
+        assert_eq!(reply.skipped, Some(1));
+        let rows = reply.prs;
         assert_eq!(rows.len(), 1, "the unparseable row is skipped");
         let r = &rows[0];
         assert_eq!(r.worktree, "/w/a");

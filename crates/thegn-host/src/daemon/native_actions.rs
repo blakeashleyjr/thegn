@@ -931,7 +931,7 @@ mod tests {
         ) -> BoxFuture<'a, ControlResult<Vec<thegn_core::db::MergeQueueRow>>> {
             panic!("unused")
         }
-        fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::PrStatusRow>>> {
+        fn pr_status(&self) -> BoxFuture<'_, ControlResult<thegn_svc::control::PrStatusReply>> {
             panic!("unused")
         }
         fn notify_push(
