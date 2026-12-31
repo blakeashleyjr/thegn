@@ -4616,6 +4616,7 @@ fn build_panel_with_loc(
     });
     let mut environments = environments;
     crate::env_ui::mark_unpulled(&mut environments, app_cfg, &cwd.to_string_lossy());
+    crate::env_ui::mark_uncopied(&mut environments, db, &cwd.to_string_lossy());
     panel.environments = environments;
     panel.environments_error = environments_error;
     let toolchain_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());

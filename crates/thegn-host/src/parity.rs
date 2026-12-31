@@ -10,11 +10,21 @@ use anyhow::Context;
 use sha2::{Digest, Sha256};
 use thegn_core::db::Db;
 use thegn_core::store::WorkspaceStore;
-use thegn_core::syncstate::{ReplayStage, manifest_for_bytes as manifest_for_artifacts};
+use thegn_core::syncstate::{
+    CheckoutState, ReplayStage, manifest_for_bytes as manifest_for_artifacts,
+};
 
 use crate::agent::block_on_provider;
 
 const DEGRADED_SCOPE: &str = "parity_degraded";
+
+/// `ui_state` scope holding the one retry a failed copy is allowed, keyed by
+/// worktree. The row is deleted when the retry is spent, so its absence next to
+/// a [`DEGRADED_SCOPE`] row means "show it, but never touch the sandbox again".
+const RETRY_SCOPE: &str = "parity_retry";
+
+/// How long the read-only checkout check may take on an open.
+const CHECKOUT_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30); // mechanism: bounds a read-only remote probe
 
 /// Largest single parity artifact (bundle, patch or untracked tar) accepted by
 /// the provider file API. Sprites limits a file write to 256 MiB, so parity
@@ -129,7 +139,7 @@ fn diff_base(wt: &Path, head: Option<&str>) -> anyhow::Result<String> {
 
 /// Which parts of the local worktree [`apply_local_parity_mode`] carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParityMode {
+pub(crate) enum ParityMode<'a> {
     /// The origin-clone transport: unpushed commits ride a thin bundle (its
     /// prerequisites are the remote-tracking tips the clone already has), plus
     /// the patch and the untracked tar.
@@ -139,23 +149,83 @@ pub(crate) enum ParityMode {
     /// A thin bundle would be wrong here: a bundle-seeded repository has no
     /// remote-tracking refs to satisfy its prerequisites.
     WorkingTreeOnly,
+    /// A later retry onto a checkout still at the given commit (`None` when it
+    /// is unborn). The host may have committed, pushed or fetched since, so the
+    /// commits are measured from the sandbox's own `HEAD`, not from the host's
+    /// remote-tracking refs: the replay always ends at the host's `HEAD`.
+    Onto(Option<&'a str>),
 }
 
-impl ParityMode {
-    fn carries_commits(self) -> bool {
-        matches!(self, ParityMode::Full)
+/// What `git bundle create <file> HEAD …` must exclude for `mode`, or `None`
+/// when there are no commits to carry.
+#[expect(clippy::disallowed_methods, reason = "off-loop provisioning path")]
+fn bundle_exclusions(
+    wt: &Path,
+    host_head: Option<&str>,
+    mode: ParityMode<'_>,
+) -> anyhow::Result<Option<Vec<String>>> {
+    use thegn_core::util::git_cmd;
+
+    let not_on_remotes = || vec!["--not".to_string(), "--remotes".to_string()];
+    let has_commits = |exclude: &[String]| -> anyhow::Result<bool> {
+        let output = git_cmd(wt)
+            .args(["rev-list", "--max-count=1", "HEAD"])
+            .args(exclude)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git rev-list failed during parity capture"
+        );
+        Ok(!output.stdout.is_empty())
+    };
+    let Some(host_head) = host_head else {
+        // An unborn HEAD has no commits to carry (and `rev-list HEAD` would fail).
+        anyhow::ensure!(
+            !matches!(mode, ParityMode::Onto(Some(_))),
+            "the local branch has no commits but the sandbox checkout does"
+        );
+        return Ok(None);
+    };
+    match mode {
+        ParityMode::WorkingTreeOnly => Ok(None),
+        ParityMode::Full => {
+            let exclude = not_on_remotes();
+            Ok(has_commits(&exclude)?.then_some(exclude))
+        }
+        ParityMode::Onto(None) => Ok(Some(Vec::new())),
+        ParityMode::Onto(Some(base)) if base == host_head => Ok(None),
+        ParityMode::Onto(Some(base)) => {
+            let known = git_cmd(wt)
+                .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
+                .output()?
+                .status
+                .success();
+            let exclude = if known {
+                vec!["--not".to_string(), base.to_string()]
+            } else {
+                not_on_remotes()
+            };
+            // An empty bundle cannot move the sandbox to the host's HEAD, and a
+            // patch taken against another commit must not be applied.
+            anyhow::ensure!(
+                has_commits(&exclude)?,
+                "the sandbox checkout is on a different commit than the local branch and no commits can be carried to it"
+            );
+            Ok(Some(exclude))
+        }
     }
 }
 
 fn record_outcome_in(db: &Db, worktree: &str, result: &anyhow::Result<()>) {
-    let stored = match result {
+    // A new outcome replaces any retry left by an earlier one.
+    let stored = db.del_ui_state(RETRY_SCOPE, worktree).and(match result {
         Ok(()) => db.del_ui_state(DEGRADED_SCOPE, worktree),
         Err(error) => db.set_ui_state(
             DEGRADED_SCOPE,
             worktree,
             &format!("{}; {}", failure_summary(error), failure_note(error)),
         ),
-    };
+    });
     if let Err(error) = stored {
         tracing::warn!(
             target: "thegn::parity",
@@ -182,6 +252,240 @@ pub(crate) fn degraded_note(db: &Db, worktree: &str) -> anyhow::Result<Option<St
     db.get_ui_state(DEGRADED_SCOPE, worktree)
 }
 
+/// The line shown while a worktree's local commits and edits are missing from
+/// its sandbox; `None` once a copy succeeded (or none ever failed).
+pub(crate) fn uncopied_message(db: &Db, worktree: &str) -> Option<String> {
+    match degraded_note(db, worktree) {
+        Ok(note) => note.map(|note| format!("{UNCOPIED}: {note}")),
+        Err(error) => Some(unreadable_message(&error)),
+    }
+}
+
+/// [`uncopied_message`] from this instance's state database.
+pub(crate) fn current_uncopied_message(worktree: &str) -> Option<String> {
+    match Db::open() {
+        Ok(db) => uncopied_message(&db, worktree),
+        Err(error) => Some(unreadable_message(&error)),
+    }
+}
+
+fn unreadable_message(error: &anyhow::Error) -> String {
+    format!("could not read whether local changes were copied: {error:#}")
+}
+
+/// The user-facing name of the state, shared by `env status` and the panel.
+pub(crate) const UNCOPIED: &str = "local changes were not copied";
+
+/// The sandbox checkout a failed copy left behind, saved so the next open can
+/// tell whether anyone has touched it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RetryRecord {
+    sandbox: String,
+    checkout: CheckoutState,
+}
+
+/// Remote operations a copy needs. Implemented by a managed provider and, in
+/// tests, by a local shell.
+pub(crate) trait ParityTransport {
+    /// Run `script` in the sandbox; returns `(exit code, combined output)`.
+    fn sh(
+        &self,
+        script: &str,
+        deadline: Option<std::time::Duration>,
+    ) -> anyhow::Result<(i32, String)>;
+    fn write_private(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()>;
+    fn read(&self, path: &str) -> anyhow::Result<Vec<u8>>;
+}
+
+pub(crate) struct ProviderParity<'a> {
+    pub(crate) provider: &'a thegn_svc::provider::Provider,
+    pub(crate) id: &'a str,
+    pub(crate) exec_env: &'a [(String, String)],
+}
+
+impl ParityTransport for ProviderParity<'_> {
+    fn sh(
+        &self,
+        script: &str,
+        deadline: Option<std::time::Duration>,
+    ) -> anyhow::Result<(i32, String)> {
+        let argv = ["/bin/sh".to_string(), "-lc".to_string(), script.to_string()];
+        block_on_provider(|| async {
+            let exec = self.provider.run_exec(self.id, &argv, None, self.exec_env);
+            match deadline {
+                Some(limit) => tokio::time::timeout(limit, exec)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("exec timed out after {}s", limit.as_secs()))?,
+                None => exec.await,
+            }
+        })
+    }
+
+    fn write_private(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        block_on_provider(|| async { self.provider.write_private(self.id, path, bytes).await })
+    }
+
+    fn read(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+        block_on_provider(|| async { self.provider.read(self.id, path).await })
+    }
+}
+
+/// The checkout at `workdir`, or `None` when its working tree has changes.
+fn checkout_state(
+    transport: &dyn ParityTransport,
+    workdir: &str,
+) -> anyhow::Result<Option<CheckoutState>> {
+    let script = thegn_core::syncstate::checkout_state_script(workdir);
+    let (code, output) = transport.sh(&script, Some(CHECKOUT_CHECK_DEADLINE))?;
+    anyhow::ensure!(
+        code == 0,
+        "the sandbox checkout could not be read (exit {code}): {}",
+        output_tail(&output)
+    );
+    thegn_core::syncstate::parse_checkout_state(&output).map_err(anyhow::Error::msg)
+}
+
+/// After a failed copy, remember the checkout it left so the next open may
+/// retry once. A checkout that is already dirty or cannot be read is not
+/// remembered: it stays visible and is never retried.
+fn arm_retry_in(
+    db: &Db,
+    transport: &dyn ParityTransport,
+    sandbox: &str,
+    worktree: &str,
+    workdir: &str,
+) -> anyhow::Result<bool> {
+    let Some(checkout) = checkout_state(transport, workdir)? else {
+        return Ok(false);
+    };
+    let record = serde_json::to_string(&RetryRecord {
+        sandbox: sandbox.to_string(),
+        checkout,
+    })?;
+    db.set_ui_state(RETRY_SCOPE, worktree, &record)?;
+    Ok(true)
+}
+
+pub(crate) fn arm_retry(
+    transport: &dyn ParityTransport,
+    sandbox: &str,
+    worktree: &str,
+    workdir: &str,
+) {
+    let armed = Db::open().and_then(|db| arm_retry_in(&db, transport, sandbox, worktree, workdir));
+    match armed {
+        Ok(true) => {}
+        Ok(false) => tracing::info!(
+            target: "thegn::parity",
+            worktree,
+            "the sandbox checkout has changes; the local copy will not be retried"
+        ),
+        Err(error) => tracing::warn!(
+            target: "thegn::parity",
+            %error,
+            worktree,
+            "could not remember the sandbox checkout; the local copy will not be retried"
+        ),
+    }
+}
+
+/// What [`retry_on_open`] did.
+#[derive(Debug)]
+pub(crate) enum RetryOutcome {
+    /// No failed copy is waiting for a retry in this sandbox.
+    NotPending,
+    /// The sandbox could not be checked; the retry is kept for a later open.
+    Unchecked(anyhow::Error),
+    /// The sandbox changed since provisioning, so nothing was written to it.
+    Changed,
+    Copied,
+    Failed(anyhow::Error),
+}
+
+fn retry_on_open_in(
+    db: &Db,
+    transport: &dyn ParityTransport,
+    sandbox: &str,
+    worktree: &str,
+    workdir: &str,
+) -> anyhow::Result<RetryOutcome> {
+    let Some(raw) = db.get_ui_state(RETRY_SCOPE, worktree)? else {
+        return Ok(RetryOutcome::NotPending);
+    };
+    let record: RetryRecord =
+        serde_json::from_str(&raw).context("the saved parity retry is malformed")?;
+    if record.sandbox != sandbox {
+        return Ok(RetryOutcome::NotPending);
+    }
+    let current = match checkout_state(transport, workdir) {
+        Ok(current) => current,
+        Err(error) => return Ok(RetryOutcome::Unchecked(error)),
+    };
+    // Spend the retry before writing anything, so an interrupted one is never
+    // repeated over a half-written checkout.
+    if !db.del_ui_state_if(RETRY_SCOPE, worktree, &raw)? {
+        return Ok(RetryOutcome::NotPending);
+    }
+    if current.as_ref() != Some(&record.checkout) {
+        return Ok(RetryOutcome::Changed);
+    }
+    let result = copy_local_state(
+        transport,
+        worktree,
+        workdir,
+        ParityMode::Onto(record.checkout.head.as_deref()),
+        Some(&record.checkout),
+    );
+    if let Err(error) = &result
+        && error
+            .downcast_ref::<ReplayFailure>()
+            .is_some_and(|failure| failure.stage == ReplayStage::Changed)
+    {
+        // Changed between the check and the replay: keep the original note.
+        return Ok(RetryOutcome::Changed);
+    }
+    record_outcome_in(db, worktree, &result);
+    Ok(match result {
+        Ok(()) => RetryOutcome::Copied,
+        Err(error) => RetryOutcome::Failed(error),
+    })
+}
+
+/// Opening an already provisioned sandbox: retry a failed copy of local changes
+/// once, only while its checkout is clean and where provisioning left it. Never
+/// fatal; the outcome is reported and the saved state says what is left.
+// off-loop: provisioning path — reached only via spawn_blocking / the pool thread / CLI.
+pub(crate) fn retry_on_open(
+    transport: &dyn ParityTransport,
+    sandbox: &str,
+    worktree: &str,
+    workdir: &str,
+) {
+    let outcome =
+        Db::open().and_then(|db| retry_on_open_in(&db, transport, sandbox, worktree, workdir));
+    match outcome {
+        Ok(RetryOutcome::NotPending) => {}
+        Ok(RetryOutcome::Copied) => {
+            thegn_core::msg::info("local changes copied into the sandbox on retry");
+        }
+        Ok(RetryOutcome::Changed) => thegn_core::msg::warn(&format!(
+            "{UNCOPIED}: the sandbox changed since it was provisioned, so nothing was overwritten"
+        )),
+        Ok(RetryOutcome::Failed(error)) => {
+            thegn_core::msg::warn(&provisioning_warning(&error));
+        }
+        Ok(RetryOutcome::Unchecked(error)) => thegn_core::msg::warn(&format!(
+            "{UNCOPIED}: the sandbox could not be checked ({error:#}); the next open tries again"
+        )),
+        Err(error) => tracing::warn!(
+            target: "thegn::parity",
+            %error,
+            worktree,
+            "could not read the saved parity retry"
+        ),
+    }
+}
+
 pub(crate) fn autonomous_refusal(
     autonomous: bool,
     worktree: &str,
@@ -192,7 +496,7 @@ pub(crate) fn autonomous_refusal(
     }
     match marker {
         Ok(Some(note)) => Some(format!(
-            "local parity for {worktree} failed earlier ({note}); autonomous agents are refused on this worktree until a later provision applies parity cleanly (re-open the worktree after fixing it, or re-create its sandbox)"
+            "local parity for {worktree} failed earlier ({note}); autonomous agents are refused on this worktree until its local changes are copied (the next open retries once if the sandbox is unchanged; otherwise re-create its sandbox)"
         )),
         Err(error) => Some(format!(
             "the parity state of {worktree} could not be read ({error}); refusing an autonomous launch"
@@ -438,12 +742,17 @@ where
     unreachable!("capture loop returns after at most two attempts")
 }
 
-fn capture(wt: &Path, tmp: &Path, mode: ParityMode) -> anyhow::Result<Capture> {
+fn capture(wt: &Path, tmp: &Path, mode: ParityMode<'_>) -> anyhow::Result<Capture> {
     capture_capped(wt, tmp, mode, MAX_UPLOAD_ARTIFACT_BYTES)
 }
 
 #[expect(clippy::disallowed_methods, reason = "off-loop provisioning path")]
-fn capture_capped(wt: &Path, tmp: &Path, mode: ParityMode, cap: u64) -> anyhow::Result<Capture> {
+fn capture_capped(
+    wt: &Path,
+    tmp: &Path,
+    mode: ParityMode<'_>,
+    cap: u64,
+) -> anyhow::Result<Capture> {
     use thegn_core::util::git_cmd;
 
     let host_head = git_cmd(wt)
@@ -470,24 +779,13 @@ fn capture_capped(wt: &Path, tmp: &Path, mode: ParityMode, cap: u64) -> anyhow::
     //    tips the sandbox clone already has). An empty bundle (nothing unpushed)
     //    exits non-zero; treat that as "no commits to carry". The bundle-seed
     //    transport skips this: the sandbox already has the branch tip.
-    // An unborn HEAD has no commits to carry (and `rev-list HEAD` would fail).
-    let unpushed = if mode.carries_commits() && host_head.is_some() {
-        let output = git_cmd(wt)
-            .args(["rev-list", "HEAD", "--not", "--remotes"])
-            .output()?;
-        anyhow::ensure!(
-            output.status.success(),
-            "git rev-list failed during parity capture"
-        );
-        !output.stdout.is_empty()
-    } else {
-        false
-    };
-    let has_bundle = if unpushed {
+    let exclusions = bundle_exclusions(wt, host_head.as_deref(), mode)?;
+    let has_bundle = if let Some(exclude) = &exclusions {
         let output = git_cmd(wt)
             .args(["bundle", "create"])
             .arg(bundle_file.path())
-            .args(["HEAD", "--not", "--remotes"])
+            .arg("HEAD")
+            .args(exclude)
             .output()?;
         anyhow::ensure!(
             output.status.success(),
@@ -578,6 +876,9 @@ pub(crate) fn failure_note(error: &anyhow::Error) -> &'static str {
         Some(ReplayStage::Cleanup) => {
             "parity was applied but its staged artifacts were left in the sandbox"
         }
+        Some(ReplayStage::Changed) => {
+            "the sandbox changed since it was provisioned; nothing was overwritten"
+        }
         Some(ReplayStage::Exec) => "the sandbox checkout state is unknown",
     }
 }
@@ -601,6 +902,7 @@ fn failure_summary(error: &anyhow::Error) -> &'static str {
         Some(ReplayStage::Patch) => "parity patch application failed",
         Some(ReplayStage::Extraction) => "parity archive extraction failed",
         Some(ReplayStage::Cleanup) => "parity artifact cleanup failed",
+        Some(ReplayStage::Changed) => "parity checkout changed",
         Some(ReplayStage::Exec) => "parity replay failed",
         None => "parity capture or upload failed",
     }
@@ -643,7 +945,25 @@ pub(crate) fn apply_local_parity_mode(
     wt_host: &str,
     workdir: &str,
     exec_env: &[(String, String)],
-    mode: ParityMode,
+    mode: ParityMode<'_>,
+) -> anyhow::Result<()> {
+    let transport = ProviderParity {
+        provider,
+        id,
+        exec_env,
+    };
+    copy_local_state(&transport, wt_host, workdir, mode, None)
+}
+
+/// Capture `wt_host` and replay it at `workdir` through `transport`. With
+/// `expected`, the replay refuses a checkout that is no longer clean and on
+/// that commit.
+fn copy_local_state(
+    transport: &dyn ParityTransport,
+    wt_host: &str,
+    workdir: &str,
+    mode: ParityMode<'_>,
+    expected: Option<&CheckoutState>,
 ) -> anyhow::Result<()> {
     use thegn_core::syncstate::{replay_script_verified, stage_dir_script, staged_artifact_path};
     let wt = Path::new(wt_host);
@@ -660,21 +980,16 @@ pub(crate) fn apply_local_parity_mode(
 
     let dir = random_staging_dir()?;
     let create_script = stage_dir_script(&dir);
-    let create_argv = vec!["/bin/sh".to_string(), "-lc".to_string(), create_script];
-    let (code, output) =
-        block_on_provider(|| async { provider.run_exec(id, &create_argv, None, exec_env).await })
-            .map_err(|error| {
-            anyhow::Error::new(ReplayFailure {
-                stage: ReplayStage::ArtifactValidation,
-                sprites_exec_404: thegn_svc::provider::is_sprites_exec_handshake_status(
-                    &error, 404,
-                ),
-                detail: format!(
-                    "staging directory {dir} could not be created privately: {}",
-                    output_tail(&error.to_string())
-                ),
-            })
-        })?;
+    let (code, output) = transport.sh(&create_script, None).map_err(|error| {
+        anyhow::Error::new(ReplayFailure {
+            stage: ReplayStage::ArtifactValidation,
+            sprites_exec_404: thegn_svc::provider::is_sprites_exec_handshake_status(&error, 404),
+            detail: format!(
+                "staging directory {dir} could not be created privately: {}",
+                output_tail(&error.to_string())
+            ),
+        })
+    })?;
     if code != 0 {
         return Err(anyhow::Error::new(ReplayFailure {
             stage: ReplayStage::ArtifactValidation,
@@ -689,9 +1004,11 @@ pub(crate) fn apply_local_parity_mode(
     let manifest = manifest_for_artifacts(&captured.artifacts);
     for ((name, bytes), expected) in captured.artifacts.iter().zip(&manifest) {
         let dst = staged_artifact_path(&dir, name);
-        block_on_provider(|| async { provider.write_private(id, &dst, bytes).await })
+        transport
+            .write_private(&dst, bytes)
             .with_context(|| format!("private upload to staging directory {dir} failed"))?;
-        let uploaded = block_on_provider(|| async { provider.read(id, &dst).await })
+        let uploaded = transport
+            .read(&dst)
             .with_context(|| format!("read-back from staging directory {dir} failed"))?;
         verify_uploaded_artifact(name, expected, &uploaded)
             .with_context(|| format!("verification in staging directory {dir} failed"))?;
@@ -710,22 +1027,21 @@ pub(crate) fn apply_local_parity_mode(
         captured.has_tar,
         "local parity applied",
     );
-    let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
-    let (code, output) =
-        block_on_provider(|| async { provider.run_exec(id, &argv, None, exec_env).await })
-            .map_err(|e| {
-                let error_detail = e.to_string();
-                anyhow::Error::new(ReplayFailure {
-                    stage: ReplayStage::Exec,
-                    sprites_exec_404: thegn_svc::provider::is_sprites_exec_handshake_status(
-                        &e, 404,
-                    ),
-                    detail: format!(
-                        "{}; uploaded artifacts retained in {dir}",
-                        output_tail(&error_detail)
-                    ),
-                })
-            })?;
+    let script = match expected {
+        Some(expected) => thegn_core::syncstate::guard_replay(workdir, expected, &script),
+        None => script,
+    };
+    let (code, output) = transport.sh(&script, None).map_err(|e| {
+        let error_detail = e.to_string();
+        anyhow::Error::new(ReplayFailure {
+            stage: ReplayStage::Exec,
+            sprites_exec_404: thegn_svc::provider::is_sprites_exec_handshake_status(&e, 404),
+            detail: format!(
+                "{}; uploaded artifacts retained in {dir}",
+                output_tail(&error_detail)
+            ),
+        })
+    })?;
     if code != 0 {
         return Err(anyhow::Error::new(ReplayFailure {
             stage: ReplayStage::from_marker(&output).unwrap_or(ReplayStage::Exec),
@@ -1577,5 +1893,337 @@ mod tests {
             let expected = thegn_core::util::hex_lower(Sha256::digest(bytes));
             assert_eq!(entry.sha256, expected);
         }
+    }
+
+    /// A host worktree and its "sandbox" clone, both real repositories, with the
+    /// sandbox reached through a local shell.
+    struct Sandbox {
+        root: tempfile::TempDir,
+        fail_writes: std::cell::Cell<bool>,
+        fail_exec: std::cell::Cell<bool>,
+        writes: std::cell::Cell<usize>,
+        /// Run in the sandbox just before the first staged write.
+        on_write: std::cell::RefCell<Option<Box<dyn Fn()>>>,
+    }
+
+    impl super::ParityTransport for Sandbox {
+        #[expect(clippy::disallowed_methods, reason = "test shell transport")]
+        fn sh(
+            &self,
+            script: &str,
+            _deadline: Option<std::time::Duration>,
+        ) -> anyhow::Result<(i32, String)> {
+            anyhow::ensure!(!self.fail_exec.get(), "exec refused");
+            let mut command = std::process::Command::new("/bin/sh");
+            command.arg("-c").arg(script);
+            for var in thegn_core::util::GIT_ENV_VARS {
+                command.env_remove(var);
+            }
+            let output = command.env("GIT_CONFIG_GLOBAL", "/dev/null").output()?;
+            Ok((
+                output.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ))
+        }
+
+        fn write_private(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_writes.get(), "upload refused");
+            if let Some(hook) = self.on_write.borrow_mut().take() {
+                hook();
+            }
+            self.writes.set(self.writes.get() + 1);
+            Ok(std::fs::write(path, bytes)?)
+        }
+
+        fn read(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+            Ok(std::fs::read(path)?)
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test fixture commands")]
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let output = thegn_core::util::git_cmd(dir)
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    impl Sandbox {
+        /// The host is one unpushed commit, one edit and one untracked file
+        /// ahead of `origin`; the sandbox is a clean clone of `origin`.
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let origin = root.path().join("origin");
+            std::fs::create_dir(&origin).unwrap();
+            git(&origin, &["init", "-q", "-b", "main"]);
+            std::fs::write(origin.join("tracked.txt"), "base\n").unwrap();
+            git(&origin, &["add", "."]);
+            git(&origin, &["commit", "-qm", "base"]);
+            git(root.path(), &["clone", "-q", "origin", "host"]);
+            git(root.path(), &["clone", "-q", "origin", "sandbox"]);
+            let host = root.path().join("host");
+            std::fs::write(host.join("committed.txt"), "committed\n").unwrap();
+            git(&host, &["add", "."]);
+            git(&host, &["commit", "-qm", "local"]);
+            std::fs::write(host.join("tracked.txt"), "edited\n").unwrap();
+            std::fs::write(host.join("untracked.txt"), "untracked\n").unwrap();
+            Self {
+                root,
+                fail_writes: std::cell::Cell::new(false),
+                fail_exec: std::cell::Cell::new(false),
+                writes: std::cell::Cell::new(0),
+                on_write: std::cell::RefCell::new(None),
+            }
+        }
+
+        fn host(&self) -> std::path::PathBuf {
+            self.root.path().join("host")
+        }
+
+        fn sandbox(&self) -> std::path::PathBuf {
+            self.root.path().join("sandbox")
+        }
+
+        fn worktree(&self) -> String {
+            self.host().to_string_lossy().into_owned()
+        }
+
+        fn workdir(&self) -> String {
+            self.sandbox().to_string_lossy().into_owned()
+        }
+
+        /// The provisioning step: copy, record, and arm the retry on failure.
+        fn provision(&self, db: &Db) -> anyhow::Result<()> {
+            let result = super::copy_local_state(
+                self,
+                &self.worktree(),
+                &self.workdir(),
+                super::ParityMode::Full,
+                None,
+            );
+            record_outcome_in(db, &self.worktree(), &result);
+            if result.is_err() {
+                super::arm_retry_in(db, self, "sb", &self.worktree(), &self.workdir()).unwrap();
+            }
+            result
+        }
+
+        fn provision_failing(&self, db: &Db) {
+            self.fail_writes.set(true);
+            self.provision(db).unwrap_err();
+            self.fail_writes.set(false);
+        }
+
+        fn open(&self, db: &Db) -> super::RetryOutcome {
+            super::retry_on_open_in(db, self, "sb", &self.worktree(), &self.workdir()).unwrap()
+        }
+
+        fn shown(&self, db: &Db) -> Option<String> {
+            super::uncopied_message(db, &self.worktree())
+        }
+
+        fn assert_matches_host(&self) {
+            assert_eq!(
+                git(&self.sandbox(), &["rev-parse", "HEAD"]),
+                git(&self.host(), &["rev-parse", "HEAD"])
+            );
+            for name in ["tracked.txt", "committed.txt", "untracked.txt"] {
+                assert_eq!(
+                    std::fs::read_to_string(self.sandbox().join(name)).unwrap(),
+                    std::fs::read_to_string(self.host().join(name)).unwrap(),
+                    "{name}"
+                );
+            }
+        }
+
+        fn no_saved_state(&self, db: &Db) -> bool {
+            use thegn_core::store::WorkspaceStore as _;
+            [super::DEGRADED_SCOPE, super::RETRY_SCOPE]
+                .iter()
+                .all(|scope| db.get_ui_state(scope, &self.worktree()).unwrap().is_none())
+        }
+    }
+
+    #[test]
+    fn a_failed_copy_is_retried_after_a_restart_and_clears_the_state() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.root.path().join("state.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            sandbox.provision_failing(&db);
+        }
+        let db = Db::open_at(&path).unwrap();
+        let shown = sandbox.shown(&db).expect("visible after a restart");
+        assert!(
+            shown.starts_with("local changes were not copied"),
+            "{shown}"
+        );
+
+        let outcome = sandbox.open(&db);
+        assert!(
+            matches!(outcome, super::RetryOutcome::Copied),
+            "{outcome:?}"
+        );
+        sandbox.assert_matches_host();
+        assert!(sandbox.no_saved_state(&db));
+        assert!(matches!(sandbox.open(&db), super::RetryOutcome::NotPending));
+    }
+
+    #[test]
+    fn a_successful_copy_leaves_no_state_behind() {
+        let sandbox = Sandbox::new();
+        let db = Db::open_memory().unwrap();
+        sandbox.provision(&db).unwrap();
+        sandbox.assert_matches_host();
+        assert!(sandbox.no_saved_state(&db));
+
+        // A later clean provision also drops the leftovers of a failed one.
+        let sandbox = Sandbox::new();
+        sandbox.provision_failing(&db);
+        assert!(!sandbox.no_saved_state(&db));
+        sandbox.provision(&db).unwrap();
+        assert!(sandbox.no_saved_state(&db));
+    }
+
+    #[test]
+    fn a_changed_sandbox_is_never_overwritten() {
+        type Change = fn(&std::path::Path);
+        let changes: [(&str, Change); 4] = [
+            ("untracked file", |dir| {
+                std::fs::write(dir.join("untracked.txt"), "sandbox work\n").unwrap();
+            }),
+            ("edit", |dir| {
+                std::fs::write(dir.join("tracked.txt"), "sandbox work\n").unwrap();
+            }),
+            ("commit", |dir| {
+                std::fs::write(dir.join("tracked.txt"), "sandbox work\n").unwrap();
+                git(dir, &["commit", "-qam", "sandbox work"]);
+            }),
+            ("branch switch", |dir| {
+                git(dir, &["checkout", "-q", "-b", "sandbox-work"]);
+            }),
+        ];
+        let snapshot = |dir: &std::path::Path| {
+            (
+                git(dir, &["rev-parse", "HEAD"]),
+                git(dir, &["symbolic-ref", "HEAD"]),
+                git(dir, &["status", "--porcelain", "-uall"]),
+                std::fs::read_to_string(dir.join("tracked.txt")).unwrap(),
+                std::fs::read_to_string(dir.join("untracked.txt")).ok(),
+            )
+        };
+        for (what, change) in changes {
+            // Changed before the open: nothing is even uploaded.
+            let sandbox = Sandbox::new();
+            let db = Db::open_memory().unwrap();
+            sandbox.provision_failing(&db);
+            change(&sandbox.sandbox());
+            let before = snapshot(&sandbox.sandbox());
+            for _ in 0..2 {
+                let outcome = sandbox.open(&db);
+                assert!(
+                    matches!(
+                        outcome,
+                        super::RetryOutcome::Changed | super::RetryOutcome::NotPending
+                    ),
+                    "{what}: {outcome:?}"
+                );
+            }
+            assert_eq!(sandbox.writes.get(), 0, "{what}");
+            assert_eq!(snapshot(&sandbox.sandbox()), before, "{what}");
+            assert!(sandbox.shown(&db).is_some(), "{what}");
+
+            // Changed while the retry was uploading: the replay itself refuses.
+            let sandbox = Sandbox::new();
+            sandbox.provision_failing(&db);
+            let dir = sandbox.sandbox();
+            *sandbox.on_write.borrow_mut() = Some(Box::new(move || change(&dir)));
+            let outcome = sandbox.open(&db);
+            assert!(
+                matches!(outcome, super::RetryOutcome::Changed),
+                "{what}: {outcome:?}"
+            );
+            assert!(sandbox.writes.get() > 0, "{what}");
+            let after = snapshot(&sandbox.sandbox());
+            let expected = Sandbox::new();
+            change(&expected.sandbox());
+            assert_eq!(after.2, snapshot(&expected.sandbox()).2, "{what}");
+            assert_eq!(after.3, snapshot(&expected.sandbox()).3, "{what}");
+            assert!(!sandbox.sandbox().join("committed.txt").exists(), "{what}");
+            assert!(sandbox.shown(&db).is_some(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_failed_retry_is_not_repeated_but_an_unreachable_sandbox_keeps_it() {
+        let sandbox = Sandbox::new();
+        let db = Db::open_memory().unwrap();
+        sandbox.provision_failing(&db);
+
+        sandbox.fail_exec.set(true);
+        assert!(matches!(
+            sandbox.open(&db),
+            super::RetryOutcome::Unchecked(_)
+        ));
+        sandbox.fail_exec.set(false);
+
+        sandbox.fail_writes.set(true);
+        assert!(matches!(sandbox.open(&db), super::RetryOutcome::Failed(_)));
+        sandbox.fail_writes.set(false);
+        assert!(matches!(sandbox.open(&db), super::RetryOutcome::NotPending));
+        assert!(sandbox.shown(&db).is_some());
+        assert!(!sandbox.sandbox().join("committed.txt").exists());
+    }
+
+    #[test]
+    fn a_checkout_left_dirty_by_the_failure_is_never_armed() {
+        let sandbox = Sandbox::new();
+        let db = Db::open_memory().unwrap();
+        std::fs::write(sandbox.sandbox().join("half.txt"), "half\n").unwrap();
+        sandbox.provision_failing(&db);
+        assert!(matches!(sandbox.open(&db), super::RetryOutcome::NotPending));
+        assert!(sandbox.shown(&db).is_some());
+    }
+
+    #[test]
+    fn a_retry_carries_commits_the_host_made_and_pushed_since() {
+        let sandbox = Sandbox::new();
+        let db = Db::open_memory().unwrap();
+        sandbox.provision_failing(&db);
+        // Now on the host's remote-tracking refs, but not in the sandbox.
+        git(&sandbox.host(), &["commit", "-qam", "later"]);
+        git(
+            &sandbox.host(),
+            &["push", "-q", "origin", "HEAD:refs/heads/pushed"],
+        );
+        std::fs::write(sandbox.host().join("tracked.txt"), "edited again\n").unwrap();
+        let outcome = sandbox.open(&db);
+        assert!(
+            matches!(outcome, super::RetryOutcome::Copied),
+            "{outcome:?}"
+        );
+        sandbox.assert_matches_host();
+    }
+
+    #[test]
+    fn a_retry_belongs_to_the_sandbox_that_failed() {
+        let sandbox = Sandbox::new();
+        let db = Db::open_memory().unwrap();
+        sandbox.provision_failing(&db);
+        let outcome = super::retry_on_open_in(
+            &db,
+            &sandbox,
+            "other",
+            &sandbox.worktree(),
+            &sandbox.workdir(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, super::RetryOutcome::NotPending));
+        assert_eq!(sandbox.writes.get(), 0);
     }
 }

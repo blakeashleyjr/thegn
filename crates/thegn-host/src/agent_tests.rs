@@ -6830,3 +6830,108 @@ fn launch_spec_full_expands_agent_env_secrets_once() {
         "expected exactly one secret expansion attempt: {log}"
     );
 }
+
+/// THE-5440: an open of an already provisioned sprite skips the plan, so the
+/// short-circuit itself must reach the retry of a failed local copy.
+#[test]
+fn opening_a_provisioned_sprite_checks_a_failed_local_copy() {
+    use std::io::{Read, Write};
+    use thegn_core::store::WorkspaceStore as _;
+
+    let _state =
+        thegn_core::testenv::IsolatedState::with_env(&[("TG_TEST_PARITY_RETRY_TOKEN", "t")]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = std::sync::Arc::clone(&requests);
+    // Detached: it serves until the test process ends.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(count) if count > 0 => request.extend_from_slice(&chunk[..count]),
+                    _ => break,
+                }
+            }
+            let line = String::from_utf8_lossy(&request)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let (status, body) = if line.contains("/exec") {
+                ("404 Not Found", "")
+            } else if line.contains("/fs/read") {
+                ("200 OK", "ok\n")
+            } else {
+                (
+                    "200 OK",
+                    r#"{"name":"sb-parity","status":"running","sprites":[{"name":"sb-parity"}],"has_more":false}"#,
+                )
+            };
+            seen.lock().unwrap().push(line);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.env.insert(
+        "sprites".into(),
+        thegn_core::config::EnvConfig {
+            placement: thegn_core::config::PlacementMode::Provider,
+            provider: thegn_core::config::EnvProviderConfig {
+                provider: "sprites".into(),
+                id: "sb-parity".into(),
+                api_base: format!("http://{address}/v1"),
+                api_key_env: "TG_TEST_PARITY_RETRY_TOKEN".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let worktree = tempfile::tempdir().unwrap();
+    let wt = worktree.path().to_string_lossy().into_owned();
+    let id = crate::provider_factory::provider_sandbox_name(&cfg, &wt, "sprites").unwrap();
+    // The ownership check refuses a sprite this instance has no record of.
+    let provider = provider_for_named(&cfg.env["sprites"].provider, &id).unwrap();
+    let thegn_svc::provider::Provider::Sprites(sprites) = &provider else {
+        panic!("a sprites env builds a Sprites provider");
+    };
+    thegn_svc::sprites::ledger::adopt(sprites.scope().expect("owner scope"), &id, 0).unwrap();
+    crate::provider_workdir::cache_home(&id, "/home/sprite");
+    crate::provider_workdir::mark_provisioned(&id);
+    let db = Db::open().unwrap();
+    db.set_ui_state("parity_degraded", &wt, "upload failed")
+        .unwrap();
+    db.set_ui_state(
+        "parity_retry",
+        &wt,
+        &format!(r#"{{"sandbox":"{id}","checkout":{{"head":null,"branch":"refs/heads/main"}}}}"#),
+    )
+    .unwrap();
+
+    let outcome = provision_provider_env_inner(
+        &cfg,
+        &wt,
+        "sprites",
+        None,
+        ProvisionMode::Foreground,
+        Some(&db),
+        &mut |_: &[ProvisionStepView]| {},
+    );
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests.iter().any(|line| line.contains("TG-STATE-OK")),
+        "no checkout check was sent: {requests:#?}; outcome {:?}",
+        outcome.err()
+    );
+    // The check could not run, so nothing was spent or cleared.
+    assert!(db.get_ui_state("parity_retry", &wt).unwrap().is_some());
+    assert!(db.get_ui_state("parity_degraded", &wt).unwrap().is_some());
+}

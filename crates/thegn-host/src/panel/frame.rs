@@ -1848,6 +1848,7 @@ mod tests {
                     bound: false,
                     token: None,
                     unpulled: false,
+                    uncopied: false,
                     detail: Vec::new(),
                 })
                 .collect(),
@@ -1963,6 +1964,7 @@ mod tests {
                 bound: false,
                 token: None,
                 unpulled: false,
+                uncopied: false,
                 detail: Vec::new(),
             })
             .collect();

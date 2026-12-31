@@ -137,6 +137,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 if env.unpulled {
                     line.push(seg(hue(Hue::Red), "  results not pulled"));
                 }
+                if env.uncopied {
+                    line.push(seg(hue(Hue::Red), format!("  {}", crate::parity::UNCOPIED)));
+                }
                 (line, Some(i))
             })
             .collect();
@@ -206,6 +209,12 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         let mut right = vec![right];
         if e.unpulled {
             right.insert(0, seg(hue(Hue::Red), "results not pulled  ".to_string()));
+        }
+        if e.uncopied {
+            right.insert(
+                0,
+                seg(hue(Hue::Red), format!("{}  ", crate::parity::UNCOPIED)),
+            );
         }
         rows.push(
             PanelRow::plain(Line::split(left, right))
@@ -298,6 +307,7 @@ mod tests {
                         bound: false,
                         token: None,
                         unpulled: false,
+                        uncopied: false,
                         detail: Vec::new(),
                     },
                     EnvSnapshot {
@@ -309,6 +319,7 @@ mod tests {
                         bound: true,
                         token: Some(false),
                         unpulled: false,
+                        uncopied: false,
                         detail: Vec::new(),
                     },
                 ],
@@ -355,6 +366,7 @@ mod tests {
             bound: false,
             token: None,
             unpulled: false,
+            uncopied: false,
             detail: vec![
                 ("placement".into(), "ssh".into()),
                 ("target".into(), target.into()),
@@ -594,6 +606,32 @@ mod tests {
                 .join("\n");
             assert_eq!(text.contains("results not pulled"), expect, "{text}");
             assert_eq!(text.contains("pull"), expect, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_uncopied_env_row_says_so_at_every_width() {
+        let mut flagged = env("one", "box1");
+        flagged.uncopied = true;
+        let model = frame(vec![flagged, env("two", "box2")]);
+        for width in [PanelWidth::Normal, PanelWidth::Half, PanelWidth::Full] {
+            let ui = PanelUi {
+                open: Section::Environments,
+                width,
+                ..Default::default()
+            };
+            let ctx = SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui: &ui,
+                cols: 160,
+                rows: 20,
+            };
+            let flagged = content(&ctx)
+                .iter()
+                .filter(|row| row_text(row).contains("local changes were not copied"))
+                .count();
+            assert_eq!(flagged, 1, "{width:?}");
         }
     }
 }

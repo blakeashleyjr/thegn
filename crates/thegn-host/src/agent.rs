@@ -4865,6 +4865,16 @@ fn provision_provider_env_inner_run(
                 tracing::debug!(target: "thegn::provider", %id, %error, "could not clear completed initial attempt");
             }
             crate::provider_workdir::mark_provisioned(&id);
+            // The plan is skipped here, so this is where a failed copy of local
+            // changes gets its one retry (a spare has no worktree to copy).
+            if name_override.is_none() {
+                let transport = crate::parity::ProviderParity {
+                    provider: &provider,
+                    id: &id,
+                    exec_env: &[],
+                };
+                crate::parity::retry_on_open(&transport, &id, worktree, &workdir);
+            }
             // A credential-free kind never receives agent auth, and never holds a
             // route-to-host bearer (`false` revokes + removes any installed one).
             if !credential_free && grant.login_files {
@@ -5473,6 +5483,12 @@ fn provision_provider_env_inner_run(
                 crate::parity::record_outcome(wt, &result);
                 if let Err(e) = &result {
                     thegn_core::msg::warn(&crate::parity::provisioning_warning(e));
+                    let transport = crate::parity::ProviderParity {
+                        provider: &provider,
+                        id: &id,
+                        exec_env: &exec_env,
+                    };
+                    crate::parity::arm_retry(&transport, &id, wt, wd);
                 }
                 Ok(())
             }

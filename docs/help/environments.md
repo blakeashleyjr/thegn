@@ -644,7 +644,8 @@ GB free)`). A host that cannot be reached is skipped until the next pass, and
   `max_lifetime_secs` (for a sprite, counted from the later of its creation
   and its ledger record, so an adopted sprite counts from adoption, as
   `env reap` does), estimated cost (hourly burn and accrued), and the same
-  health probe. A sandbox the provider reports cold, stopped or suspended is
+  health probe. It also says when local changes were not copied into the
+  sandbox. A sandbox the provider reports cold, stopped or suspended is
   not probed (a probe would wake and bill it); its health shows `unknown` with
   that reason. `--watch` refreshes every 5 s (`--interval`, at least 1) and
   prints a line when a restart, an out-of-memory kill or a disk reaching 90% is
@@ -1360,7 +1361,15 @@ VM also clears a stale pin left by an earlier VM with the same name.
 
 If local parity fails during provider provisioning, autonomous launches on
 that worktree are refused until a later provision applies parity cleanly;
-interactive panes can still open. Parity capture checks HEAD, tracked diff
+interactive panes can still open. Until the copy succeeds, `thegn env status`
+and the worktree's row in the Environments panel say
+"local changes were not copied", also after a restart. The next open of the
+provisioned sandbox retries the copy once, and only if its checkout has no
+changes and is still on the commit and branch provisioning left it on.
+A changed sandbox is never overwritten: thegn warns, keeps the state visible
+and does not retry again, so copy the work out yourself and re-create the
+sandbox. If the sandbox cannot be checked, the retry is kept for a later open.
+Parity capture checks HEAD, tracked diff
 bytes, untracked paths, bytes and archive-relevant file modes, and Git status
 before publishing; a changing worktree is retried once, then reported as a
 failure. Captured artifacts are uploaded into a fresh operation-scoped sandbox

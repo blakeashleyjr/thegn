@@ -73,6 +73,10 @@ pub struct EnvStatusReport {
     /// Why the inventory row is missing (read failed, partial listing).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inventory_note: Option<String>,
+    /// Set while the last copy of local commits and edits into the sandbox
+    /// failed; absent once a copy succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_changes: Option<String>,
     pub health: HealthReport,
     /// SSH placement facts; provider sandbox fields are empty for this report.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,6 +265,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         let reading = reading.unwrap_or_default();
         sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)
     });
+    let local_changes = crate::parity::current_uncopied_message(&wt);
     Ok(EnvStatusReport {
         generated_ms: now_ms,
         worktree: wt,
@@ -273,6 +278,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
         region: info.as_ref().and_then(|i| i.region.clone()),
         cost,
         inventory_note,
+        local_changes,
         health,
         ssh: None,
     })
@@ -335,6 +341,7 @@ fn ssh_report(env: String, worktree: String, ssh: crate::ssh_probe::SshStatus) -
         region: None,
         cost: None,
         inventory_note: None,
+        local_changes: None,
         health: super::fleet_inspect::unprobed_report(
             "SSH worktree; provider health sampling does not apply".into(),
             None,
@@ -412,6 +419,9 @@ pub(crate) fn report_lines(report: &EnvStatusReport) -> Vec<String> {
             "! inventory: {}",
             super::fleet::sanitize_text(note, 256)
         ));
+    }
+    if let Some(note) = &report.local_changes {
+        lines.push(format!("! {}", super::fleet::sanitize_text(note, 256)));
     }
     lines.extend(health_lines(&report.health));
     lines
@@ -497,6 +507,7 @@ mod tests {
                 accrued_usd: Some(1.5),
             }),
             inventory_note: None,
+            local_changes: None,
             health,
             ssh: None,
         }
@@ -889,5 +900,30 @@ mod tests {
             })
         ));
         assert!(crate::Cli::try_parse_from(["thegn", "env", "status", "--interval", "2"]).is_err());
+    }
+
+    #[test]
+    fn a_failed_local_copy_is_reported_after_a_restart() {
+        // Every call opens the state database anew, as a restarted process does.
+        let _state = thegn_core::testenv::IsolatedState::new();
+        crate::parity::record_outcome("/w", &Err(anyhow!("boom")));
+
+        let mut r = report("");
+        r.local_changes = crate::parity::current_uncopied_message("/w");
+        let text = report_lines(&r).join("\n");
+        assert!(
+            text.contains("! local changes were not copied: parity capture or upload failed"),
+            "{text}"
+        );
+        assert!(
+            serde_json::to_value(&r).unwrap()["local_changes"]
+                .as_str()
+                .unwrap()
+                .contains("not copied")
+        );
+
+        r.local_changes = crate::parity::current_uncopied_message("/other");
+        assert_eq!(r.local_changes, None);
+        assert!(!report_lines(&r).join("\n").contains("local changes"));
     }
 }

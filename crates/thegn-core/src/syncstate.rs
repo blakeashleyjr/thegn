@@ -111,6 +111,8 @@ pub enum ReplayStage {
     Patch,
     Extraction,
     Cleanup,
+    /// The checkout is not the one the caller expected; nothing was touched.
+    Changed,
 }
 
 impl ReplayStage {
@@ -124,6 +126,7 @@ impl ReplayStage {
             "TG-PARITY-ERROR:patch" => Some(Self::Patch),
             "TG-PARITY-ERROR:extraction" => Some(Self::Extraction),
             "TG-PARITY-ERROR:cleanup" => Some(Self::Cleanup),
+            "TG-PARITY-ERROR:changed" => Some(Self::Changed),
             _ => None,
         })
     }
@@ -257,6 +260,82 @@ pub fn parse_capture_output(out: &str) -> Result<CaptureReport, String> {
         branch: branch.unwrap_or_else(|| "HEAD".into()),
         artifacts,
     })
+}
+
+/// The commit and branch a sandbox checkout was on, as reported by
+/// [`checkout_state_script`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckoutState {
+    /// `None` for an unborn branch.
+    pub head: Option<String>,
+    /// The full symbolic ref, or `detached`.
+    pub branch: String,
+}
+
+/// Shell that sets `tg_head`, `tg_branch` and `tg_dirty` for the current
+/// directory, running `fail` when any of them cannot be read.
+fn read_checkout_state(fail: &str) -> String {
+    format!(
+        "git rev-parse --git-dir >/dev/null 2>&1 || {fail}; \
+         tg_head=$(git rev-parse -q --verify HEAD 2>/dev/null) || tg_head=none; \
+         tg_branch=$(git symbolic-ref -q HEAD 2>/dev/null) || tg_branch=detached; \
+         tg_dirty=$(git status --porcelain --untracked-files=all --ignore-submodules=none 2>/dev/null) || {fail}; "
+    )
+}
+
+/// Build the sh script that reports the checkout at `workdir`: `TG-HEAD`,
+/// `TG-BRANCH`, `TG-TREE clean|dirty`, then `TG-STATE-OK`.
+pub fn checkout_state_script(workdir: &str) -> String {
+    format!(
+        "cd {} || exit 1; {}\
+         echo \"TG-HEAD $tg_head\"; echo \"TG-BRANCH $tg_branch\"; \
+         if [ -z \"$tg_dirty\" ]; then echo 'TG-TREE clean'; else echo 'TG-TREE dirty'; fi; \
+         echo TG-STATE-OK",
+        sh_quote(workdir),
+        read_checkout_state("exit 1")
+    )
+}
+
+/// Parse [`checkout_state_script`] output. `Ok(None)` means the working tree
+/// has changes; an incomplete or malformed report is an error.
+pub fn parse_checkout_state(out: &str) -> Result<Option<CheckoutState>, String> {
+    let field = |prefix: &str| {
+        out.lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))
+            .map(str::trim)
+            .ok_or_else(|| format!("checkout report missing {}", prefix.trim()))
+    };
+    if !out.lines().any(|line| line.trim() == "TG-STATE-OK") {
+        return Err("checkout report missing TG-STATE-OK (the check was incomplete)".into());
+    }
+    let head = match field("TG-HEAD ")? {
+        "none" => None,
+        oid if is_hex_oid(oid) => Some(oid.to_ascii_lowercase()),
+        other => return Err(format!("bad HEAD in checkout report: {other:?}")),
+    };
+    let branch = field("TG-BRANCH ")?.to_string();
+    match field("TG-TREE ")? {
+        "clean" => Ok(Some(CheckoutState { head, branch })),
+        "dirty" => Ok(None),
+        other => Err(format!("bad tree state in checkout report: {other:?}")),
+    }
+}
+
+/// Prefix `replay` with a check that the checkout at `workdir` is still clean
+/// and on `expected`. A mismatch, or a checkout that cannot be read, exits with
+/// `TG-PARITY-ERROR:changed` before the replay runs, so the check and the
+/// overwrite share one remote command.
+pub fn guard_replay(workdir: &str, expected: &CheckoutState, replay: &str) -> String {
+    let changed = "{ echo 'TG-PARITY-ERROR:changed'; exit 70; }";
+    format!(
+        "cd {} || {changed}; {}\
+         if [ -n \"$tg_dirty\" ] || [ \"$tg_head\" != {} ] || [ \"$tg_branch\" != {} ]; then {changed}; fi; \
+         {replay}",
+        sh_quote(workdir),
+        read_checkout_state(changed),
+        sh_quote(expected.head.as_deref().unwrap_or("none")),
+        sh_quote(&expected.branch),
+    )
 }
 
 /// Build the sh script that replays a previously-uploaded artifact triple over
@@ -1707,5 +1786,55 @@ mod tests {
                 sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
             }]
         );
+    }
+
+    #[test]
+    fn checkout_state_parses_clean_dirty_and_refuses_partial_reports() {
+        let oid = "a".repeat(40);
+        let clean = format!(
+            "noise\nTG-HEAD {oid}\nTG-BRANCH refs/heads/main\nTG-TREE clean\nTG-STATE-OK\n"
+        );
+        assert_eq!(
+            parse_checkout_state(&clean).unwrap(),
+            Some(CheckoutState {
+                head: Some(oid),
+                branch: "refs/heads/main".into()
+            })
+        );
+        assert_eq!(
+            parse_checkout_state(&clean.replace("TREE clean", "TREE dirty")).unwrap(),
+            None
+        );
+        assert!(parse_checkout_state(&clean.replace("TG-STATE-OK", "")).is_err());
+        assert!(parse_checkout_state(&clean.replace("TREE clean", "TREE ?")).is_err());
+        assert!(
+            parse_checkout_state("TG-HEAD zz\nTG-BRANCH x\nTG-TREE clean\nTG-STATE-OK").is_err()
+        );
+    }
+
+    #[test]
+    fn guarded_replay_fails_closed_when_the_checkout_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = CheckoutState {
+            head: None,
+            branch: "refs/heads/main".into(),
+        };
+        for workdir in [dir.path().join("missing"), dir.path().to_path_buf()] {
+            let script = guard_replay(workdir.to_str().unwrap(), &expected, "echo REPLAYED");
+            let mut command = std::process::Command::new("/bin/sh");
+            command.arg("-c").arg(&script);
+            for var in crate::util::GIT_ENV_VARS {
+                command.env_remove(var);
+            }
+            // Keep git from finding a repository above the temp dir.
+            let output = command
+                .env("GIT_CEILING_DIRECTORIES", dir.path().parent().unwrap())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(output.status.code(), Some(70), "{text}");
+            assert_eq!(ReplayStage::from_marker(&text), Some(ReplayStage::Changed));
+            assert!(!text.contains("REPLAYED"), "{text}");
+        }
     }
 }

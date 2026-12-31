@@ -46,6 +46,8 @@ pub struct EnvSnapshot {
     pub token: Option<bool>,
     /// The bound vercel sandbox holds results not yet pulled back (set by hydration).
     pub unpulled: bool,
+    /// The last copy of local changes into the bound sandbox failed (set by hydration).
+    pub uncopied: bool,
     /// Sanitized-at-render config details. Never contains secret values or identity paths.
     pub detail: Vec<(String, String)>,
 }
@@ -227,6 +229,7 @@ pub fn env_snapshots(cfg: &Config, bound: Option<&str>) -> Vec<EnvSnapshot> {
                 bound: bound == Some(name.as_str()),
                 token,
                 unpulled: false,
+                uncopied: false,
                 detail,
             }
         })
@@ -246,6 +249,20 @@ pub(crate) fn mark_unpulled(envs: &mut [EnvSnapshot], cfg: &Config, worktree: &s
                 "results",
                 "not pulled (p to pull)".to_string(),
             );
+        }
+    }
+}
+
+/// Flag the bound provider env whose sandbox is missing local commits and edits.
+/// Runs in the hydration producer (off-loop: it reads the state DB).
+pub(crate) fn mark_uncopied(envs: &mut [EnvSnapshot], db: &thegn_core::db::Db, worktree: &str) {
+    for env in envs
+        .iter_mut()
+        .filter(|e| e.bound && e.placement == "provider")
+    {
+        if let Some(message) = crate::parity::uncopied_message(db, worktree) {
+            env.uncopied = true;
+            push_detail(&mut env.detail, "local changes", message);
         }
     }
 }
@@ -859,6 +876,7 @@ mod tests {
             bound,
             token: None,
             unpulled: false,
+            uncopied: false,
             detail: Vec::new(),
         }
     }
@@ -1124,6 +1142,7 @@ mod tests {
             bound: true,
             token: None,
             unpulled: false,
+            uncopied: false,
             detail: Vec::new(),
         };
         assert_eq!(bind_decision(&env, "/wt"), BindDecision::AlreadyBound);
@@ -1141,6 +1160,7 @@ mod tests {
             bound: true,
             token: None,
             unpulled: false,
+            uncopied: false,
             detail: Vec::new(),
         };
 
@@ -1442,5 +1462,32 @@ mod tests {
             .expect("credentials row");
         assert!(creds.1.starts_with("upload"), "{creds:?}");
         assert!(creds.1.contains("agent login files"), "{creds:?}");
+    }
+
+    #[test]
+    fn a_failed_local_copy_flags_only_the_bound_provider_env() {
+        use thegn_core::store::WorkspaceStore as _;
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.set_ui_state("parity_degraded", "/wt", "upload failed")
+            .unwrap();
+        let mut envs = vec![
+            snapshot("bound", "provider", true),
+            snapshot("other", "provider", false),
+            snapshot("local", "local", true),
+        ];
+        mark_uncopied(&mut envs, &db, "/elsewhere");
+        assert!(envs.iter().all(|env| !env.uncopied));
+        mark_uncopied(&mut envs, &db, "/wt");
+        assert_eq!(
+            envs.iter().map(|env| env.uncopied).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(
+            envs[0].detail,
+            [(
+                "local changes".to_string(),
+                "local changes were not copied: upload failed".to_string()
+            )]
+        );
     }
 }
