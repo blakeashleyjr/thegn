@@ -472,8 +472,9 @@ restarts the server, which opens the database again.
    is the `pre-migrate` file whose `-v<old schema>` is the recorded version and
    whose timestamp is later than the one in your own backup directory's name.
    If several match, take the earliest. An older file is from an earlier
-   attempt. If none matches (thegn migrates even when that backup fails), use
-   the `thegn.db` from your own backup directory.
+   attempt. If none matches (the server migrated with
+   `THEGN_MIGRATE_WITHOUT_BACKUP=1` set, or the file was removed), use the
+   `thegn.db` from your own backup directory.
 
 4. Restore it. Set `restore` to the file you picked and `expected` to the
    recorded schema version. The block copies the file next to the live database

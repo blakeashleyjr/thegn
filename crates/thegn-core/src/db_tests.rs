@@ -503,6 +503,134 @@ fn file_backed_migration_backs_up_through_a_non_utf8_path() {
     );
 }
 
+/// Every schema object plus `user_version`, for before/after comparison.
+fn stamped_schema(path: &std::path::Path) -> (i64, Vec<(String, String, Option<String>)>) {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+        .unwrap();
+    let objects = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    (stored_user_version(path), objects)
+}
+
+/// A v1 database whose `workspaces` table the v3 step would drop, so any schema
+/// change made before the refusal is visible.
+fn seed_v1_database(path: &std::path::Path) {
+    Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE workspaces(session_name TEXT PRIMARY KEY);
+             INSERT INTO workspaces VALUES ('keep-me');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+}
+
+#[test]
+fn failed_backup_refuses_the_migration_and_leaves_the_schema_unchanged() {
+    let _env = crate::testenv::EnvGuard::unset(&[crate::db_backup::MIGRATE_WITHOUT_BACKUP_ENV]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    seed_v1_database(&path);
+    let before = stamped_schema(&path);
+
+    let error = match crate::db_backup::with_failing_writer(|| Db::open_at(&path)) {
+        Ok(_) => panic!("a failed backup must refuse the migration"),
+        Err(error) => error,
+    };
+
+    assert!(
+        error
+            .downcast_ref::<crate::db_backup::MigrationBackupError>()
+            .is_some(),
+        "{error:#}"
+    );
+    let message = error.to_string();
+    for expected in [
+        path.to_str().unwrap(),
+        "injected backup write failure",
+        "Free disk space",
+        "THEGN_MIGRATE_WITHOUT_BACKUP=1",
+    ] {
+        assert!(message.contains(expected), "missing {expected}: {message}");
+    }
+    assert_eq!(stamped_schema(&path), before);
+    let row: String = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT session_name FROM workspaces", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(row, "keep-me");
+
+    // Once the cause is fixed, the same database migrates normally.
+    drop(Db::open_at(&path).unwrap());
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+}
+
+#[test]
+fn override_migrates_without_a_backup_and_warns() {
+    #[derive(Clone)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _env =
+        crate::testenv::EnvGuard::set(&[(crate::db_backup::MIGRATE_WITHOUT_BACKUP_ENV, "1")]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+    seed_v1_database(&path);
+    let capture = Capture(Default::default());
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+
+    let opened = tracing::subscriber::with_default(subscriber, || {
+        crate::db_backup::with_failing_writer(|| Db::open_at(&path))
+    });
+
+    drop(opened.unwrap());
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("WARN"), "{log}");
+    assert!(log.contains("continuing without a rollback copy"), "{log}");
+    assert!(log.contains("injected backup write failure"), "{log}");
+}
+
+#[test]
+fn new_and_in_memory_databases_open_without_a_backup() {
+    let _env = crate::testenv::EnvGuard::unset(&[crate::db_backup::MIGRATE_WITHOUT_BACKUP_ENV]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("thegn.db");
+
+    crate::db_backup::with_failing_writer(|| {
+        drop(Db::open_at(&path).unwrap());
+        drop(Db::open_memory().unwrap());
+    });
+
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+    let backups = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .filter(|name| crate::db_backup::is_backup_name(name))
+        .count();
+    assert_eq!(backups, 0);
+}
+
 fn assert_uninstalled_policy_refusal(path: &std::path::Path) {
     let before = std::fs::read(path).unwrap();
     let error = match Db::open_at(path) {

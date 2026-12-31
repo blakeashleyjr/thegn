@@ -3,6 +3,8 @@
 //! The migrator is forward-only: once `user_version` is stamped higher, an older
 //! build refuses the file. A timestamped SQLite online backup next to the
 //! database makes a bad migration (or a rollback to the previous release) recoverable.
+//! If that copy cannot be written and verified, the migration is refused unless
+//! `THEGN_MIGRATE_WITHOUT_BACKUP=1` is set.
 //! Automatic rotation retains the just-published copy plus the two newest
 //! remaining copies by stamp. Restore steps live in
 //! `docs/help/upgrading-and-uninstalling.md`.
@@ -16,6 +18,103 @@ pub const KEEP: usize = 3;
 
 const PREFIX: &str = "thegn.db.pre-migrate-";
 const SUFFIX: &str = ".bak";
+
+/// Escape hatch for [`MigrationBackupError`]: set to `1`/`true`/`yes` to migrate
+/// even though no rollback copy could be written.
+pub const MIGRATE_WITHOUT_BACKUP_ENV: &str = "THEGN_MIGRATE_WITHOUT_BACKUP";
+
+/// A forward migration was refused, before any schema change, because its
+/// rollback copy could not be written and verified.
+#[derive(Debug)]
+pub struct MigrationBackupError {
+    database: PathBuf,
+    observed: i64,
+    required: i64,
+    cause: anyhow::Error,
+}
+
+impl std::fmt::Display for MigrationBackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to migrate state database {} from schema v{} to v{} because its backup failed: {:#}. The database was not migrated. Free disk space or fix the cause, then retry. To migrate without a rollback copy, set {MIGRATE_WITHOUT_BACKUP_ENV}=1",
+            self.database.display(),
+            self.observed,
+            self.required,
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for MigrationBackupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// Read the [`MIGRATE_WITHOUT_BACKUP_ENV`] escape hatch.
+fn migrate_without_backup_allowed() -> bool {
+    matches!(
+        std::env::var(MIGRATE_WITHOUT_BACKUP_ENV).as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+/// Back up `db_file` before it migrates from `from_version` to `to_version`.
+/// An error means the caller must not change the schema. With
+/// [`MIGRATE_WITHOUT_BACKUP_ENV`] set, a failed backup only warns.
+pub(crate) fn require_backup_before_migration(
+    conn: &Connection,
+    db_file: &Path,
+    from_version: i64,
+    to_version: i64,
+) -> Result<()> {
+    match backup_before_migration(conn, db_file, from_version, chrono::Utc::now()) {
+        Ok(backup) => tracing::info!(
+            target: "thegn::db",
+            from = from_version,
+            to = to_version,
+            backup = %backup.display(),
+            "backed up the state database before migrating"
+        ),
+        Err(cause) if migrate_without_backup_allowed() => tracing::warn!(
+            target: "thegn::db",
+            error = %format!("{cause:#}"),
+            database = %db_file.display(),
+            override_env = MIGRATE_WITHOUT_BACKUP_ENV,
+            "could not back up the state database before migrating; continuing without a rollback copy"
+        ),
+        Err(cause) => {
+            return Err(MigrationBackupError {
+                database: db_file.to_path_buf(),
+                observed: from_version,
+                required: to_version,
+                cause,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_WRITES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `body` with every backup write on this thread failing part-way.
+#[cfg(test)]
+pub(crate) fn with_failing_writer<T>(body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAIL_WRITES.set(false);
+        }
+    }
+    FAIL_WRITES.set(true);
+    let _reset = Reset;
+    body()
+}
 
 /// `thegn.db.pre-migrate-<UTC stamp>-v<from>.bak`. The stamp is fixed-width
 /// (`%Y%m%dT%H%M%SZ`), so names sort chronologically as plain strings.
@@ -86,6 +185,11 @@ pub fn backup_before_migration(
         from_version,
         now,
         |conn, temporary| {
+            #[cfg(test)]
+            if FAIL_WRITES.get() {
+                std::fs::write(temporary, b"partial output")?;
+                anyhow::bail!("injected backup write failure");
+            }
             conn.backup("main", temporary, rusqlite::backup::NO_PROGRESS)
                 .with_context(|| format!("write backup {}", temporary.display()))?;
             Ok(())

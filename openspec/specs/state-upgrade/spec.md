@@ -22,7 +22,17 @@ When a schema migration is refused because another thegn process still holds the
 
 ### Requirement: Forward migrations are preceded by a rotated backup
 
-Before migrating an existing database to a newer schema, thegn SHALL write a verified copy named `thegn.db.pre-migrate-<UTC stamp>-v<old>.bak` beside it. Automatic rotation SHALL keep the just-published copy plus the two newest remaining copies by stamp. A failed backup SHALL warn and SHALL NOT block the migration.
+Before migrating an existing database to a newer schema, thegn SHALL write a verified copy named `thegn.db.pre-migrate-<UTC stamp>-v<old>.bak` beside it. Automatic rotation SHALL keep the just-published copy plus the two newest remaining copies by stamp. If the backup cannot be written and verified, thegn SHALL refuse the migration before the first schema change, with an error that names the database, the cause and the next step. `THEGN_MIGRATE_WITHOUT_BACKUP=1` SHALL allow the migration to continue with a warning. Creating a new or in-memory database SHALL NOT require a backup.
+
+#### Scenario: Backup fails
+
+- **WHEN** the backup of an existing database fails and the override is not set
+- **THEN** the open returns an error, and the schema and `user_version` are unchanged
+
+#### Scenario: Backup fails with the override set
+
+- **WHEN** the backup fails and `THEGN_MIGRATE_WITHOUT_BACKUP=1` is set
+- **THEN** a warning is logged and the migration completes
 
 #### Scenario: Rotation
 

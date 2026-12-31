@@ -493,6 +493,7 @@ pub const REGISTRY: &[EnvVar] = &[
     var("THEGN_METRICS_MAX_BODY_BYTES", Overlay, "Sets `metrics.max_body_bytes`."),
     var("THEGN_METRICS_PRIVATE_FIXTURE_UMASK_CHILD", Test, "Marks the child process of a test in `metrics/src/collect/linux/mod.rs`."),
     var("THEGN_METRICS_TIMEOUT_MS", Overlay, "Sets `metrics.timeout_ms`."),
+    var("THEGN_MIGRATE_WITHOUT_BACKUP", Public, "Set to 1 to migrate the state database even when its backup fails."),
     var("THEGN_MODEL_PROXY_CONFIG", Child, "Config file for the model proxy process."),
     var("THEGN_MODEL_PROXY_SECRET_FILE", Child, "File that holds the model proxy's host secret."),
     var("THEGN_MODEL_REFRESH_MS", Public, "Interval in milliseconds between background refreshes of the sidebar model (minimum 500)."),

@@ -272,7 +272,11 @@ verified copy next to it, named
 `thegn.db.pre-migrate-<UTC timestamp>-v<old schema>.bak` (for example
 `thegn.db.pre-migrate-20261130T120000Z-v82.bak`), mode 0600. Automatic rotation
 keeps the just-published copy plus the two newest remaining copies by stamp.
-If the copy fails, thegn logs a warning and migrates anyway.
+If the copy fails, thegn refuses to migrate and leaves the schema unchanged. The
+error names the database and the cause, which is often a full disk. Free space,
+then start thegn again. To migrate without a rollback copy, set
+`THEGN_MIGRATE_WITHOUT_BACKUP=1` for that one start; thegn then logs a warning
+and migrates. Creating a new database needs no backup.
 
 On a server that restarts automatically, first stop it through its supervisor
 (see **Servers that restart automatically** below); `thegn daemon stop` is not

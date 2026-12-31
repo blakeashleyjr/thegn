@@ -1995,7 +1995,11 @@ fn add_open_context(error: anyhow::Error, path: &Path) -> anyhow::Error {
     // These errors already carry the exact refusal and remedy. Wrapping them
     // would make ordinary `Display` show only generic open guidance and hide
     // instructions such as the migration grant or `thegn daemon stop`.
-    if error.downcast_ref::<MigrationAccessError>().is_some() {
+    if error.downcast_ref::<MigrationAccessError>().is_some()
+        || error
+            .downcast_ref::<crate::db_backup::MigrationBackupError>()
+            .is_some()
+    {
         return error;
     }
     let sqlite = error
@@ -2773,25 +2777,12 @@ impl Db {
             });
         }
         // Forward migration of an existing database: keep a verified, rotated copy
-        // next to it first (the schema is forward-only). A failed backup warns but
-        // never blocks startup.
+        // next to it first (the schema is forward-only). A failed backup refuses
+        // the migration here, before the first schema change, unless overridden.
         if ver > 0
             && let Some(file) = filesystem_path.filter(|path| !path.as_os_str().is_empty())
         {
-            match crate::db_backup::backup_before_migration(&conn, file, ver, chrono::Utc::now()) {
-                Ok(backup) => tracing::info!(
-                    target: "thegn::db",
-                    from = ver,
-                    to = SCHEMA_VERSION,
-                    backup = %backup.display(),
-                    "backed up the state database before migrating"
-                ),
-                Err(error) => tracing::warn!(
-                    target: "thegn::db",
-                    %error,
-                    "could not back up the state database before migrating; continuing"
-                ),
-            }
+            crate::db_backup::require_backup_before_migration(&conn, file, ver, SCHEMA_VERSION)?;
         }
         // The v2→v3 remap has no faithful transform — drop & recreate. Guard it
         // to `ver < 3` so later, purely-additive bumps (v3→v4: new `tab_layout`
