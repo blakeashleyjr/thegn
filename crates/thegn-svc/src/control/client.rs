@@ -895,6 +895,42 @@ const REMOTE_LIVENESS: Liveness = Liveness {
     read_idle: client_timeouts::READ_IDLE,
 };
 
+/// A remote stream's ping schedule. One timer lasts for the whole connection,
+/// so a stalled consumer neither pauses nor restarts it.
+struct PingTimer {
+    interval: tokio::time::Interval,
+    read_idle: Duration,
+}
+
+impl PingTimer {
+    fn new(liveness: Liveness) -> Self {
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + liveness.ping_every,
+            liveness.ping_every,
+        );
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            interval,
+            read_idle: liveness.read_idle,
+        }
+    }
+}
+
+/// How long a write started now may block before the peer counts as dead.
+fn write_deadline(timer: Option<&PingTimer>) -> Option<tokio::time::Instant> {
+    timer.map(|timer| tokio::time::Instant::now() + timer.read_idle)
+}
+
+/// Wait until a ping is due. Local streams have no timer and never resolve.
+async fn ping_due(timer: &mut Option<PingTimer>) {
+    match timer {
+        Some(timer) => {
+            timer.interval.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// The JSON envelope shared by SSE, plugin consumers, and CLI-facing client
 /// code. The frame kind comes from [`EventFrame::kind`], so formatters cannot
 /// drift from filter validation or SSE metadata.
@@ -3129,11 +3165,7 @@ where
     let mut guard = StreamGuard::new(mode);
     let mut budget = ByteBudget::new(STREAM_BYTE_BUDGET);
     let mut idle_deadline = liveness.map(|l| tokio::time::Instant::now() + l.read_idle);
-    let mut ping = liveness.map(|l| tokio::time::interval(l.ping_every));
-    if let Some(interval) = &mut ping {
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
-    }
+    let mut ping = liveness.map(PingTimer::new);
     loop {
         tokio::select! {
             msg = ws.next() => match msg {
@@ -3150,7 +3182,7 @@ where
                                 &mut budget,
                                 &mut ws,
                                 &mut upstream,
-                                liveness,
+                                &mut ping,
                             )
                             .await
                             {
@@ -3199,24 +3231,45 @@ where
                 }
             },
             _ = async { tokio::time::sleep_until(idle_deadline.expect("enabled with liveness")).await }, if liveness.is_some() => return StreamEnd::LivenessTimeout,
-            _ = async { if let Some(interval) = &mut ping { interval.tick().await; } }, if liveness.is_some() => {
-                let send = ws.send(Message::Ping(
-                    upstream.proof.as_ref().map(ResizeProof::ping_payload).unwrap_or_default().into(),
-                ));
-                let result = tokio::time::timeout_at(idle_deadline.expect("enabled with liveness"), send).await;
-                match result {
-                    Err(_) => return StreamEnd::LivenessTimeout,
-                    Ok(Err(_)) => return StreamEnd::TransportLost("failed to send websocket ping".into()),
-                    Ok(Ok(())) => {}
+            _ = ping_due(&mut ping) => {
+                if let Err(end) = send_liveness_ping(&mut ws, upstream.proof.as_ref(), idle_deadline).await {
+                    return end;
                 }
             },
         }
     }
 }
 
+/// Send one liveness ping. A write still blocked at `deadline` means the peer
+/// has stopped reading; a failed one means the transport is gone.
+async fn send_liveness_ping<S>(
+    ws: &mut Ws<S>,
+    proof: Option<&ResizeProof>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(), StreamEnd>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::Message;
+    let payload = proof.map(ResizeProof::ping_payload).unwrap_or_default();
+    let send = ws.send(Message::Ping(payload.into()));
+    let sent = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, send)
+            .await
+            .map_err(|_| StreamEnd::LivenessTimeout)?,
+        None => send.await,
+    };
+    sent.map_err(|_| StreamEnd::TransportLost("failed to send websocket ping".into()))
+}
+
 /// Deliver an already-decoded frame without blocking the pump's ability to
 /// service local control. `reserve` leaves ownership of the frame here while
 /// Close (and other controls) remain selectable under downstream backpressure.
+///
+/// Pings keep going out too: the daemon closes a remote stream it hears nothing
+/// from. The socket is not read here, so backpressure still reaches the daemon.
+/// That also means a missing pong proves nothing during the stall (it may sit
+/// behind unread frames); a dead peer shows up as a failed or blocked write.
 async fn send_frame_while_servicing_control<S>(
     frames: &tokio_mpsc::Sender<EventFrame>,
     frame: EventFrame,
@@ -3224,7 +3277,7 @@ async fn send_frame_while_servicing_control<S>(
     budget: &mut ByteBudget,
     ws: &mut Ws<S>,
     upstream: &mut Upstream,
-    liveness: Option<Liveness>,
+    ping: &mut Option<PingTimer>,
 ) -> Result<bool, StreamEnd>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -3239,9 +3292,8 @@ where
                 Err(_) => return Ok(false),
             },
             control = upstream.ctrl.recv() => {
-                let sent = match liveness {
-                    Some(liveness) => {
-                        let deadline = tokio::time::Instant::now() + liveness.read_idle;
+                let sent = match write_deadline(ping.as_ref()) {
+                    Some(deadline) => {
                         match tokio::time::timeout_at(deadline, send_attach_control(ws, control, &mut upstream.proof)).await {
                             Ok(sent) => sent,
                             Err(_) => return Err(StreamEnd::LivenessTimeout),
@@ -3252,6 +3304,9 @@ where
                 if !sent {
                     return Ok(false);
                 }
+            }
+            _ = ping_due(ping) => {
+                send_liveness_ping(ws, upstream.proof.as_ref(), write_deadline(ping.as_ref())).await?;
             }
         }
     }
@@ -4060,7 +4115,7 @@ mod tests {
                 ctrl: ctrl_rx,
                 proof: None,
             },
-            None,
+            &mut None,
         )
         .await;
 
@@ -4069,6 +4124,208 @@ mod tests {
             "Close ends the pump without waiting for capacity"
         );
         assert!(server.await.unwrap(), "the peer must receive Close");
+    }
+
+    /// Both ends of an in-memory WebSocket, so a paused clock drives everything.
+    async fn duplex_ws(
+        buffer: usize,
+    ) -> (
+        Ws<tokio::io::DuplexStream>,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (client, server) = tokio::io::duplex(buffer);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+        )
+    }
+
+    fn numbered_pane_frame(seq: u64) -> EventFrame {
+        let session = "s1".to_string();
+        if seq == 0 {
+            return EventFrame::PaneSnapshot {
+                session,
+                seq,
+                cols: 80,
+                rows: 24,
+                bytes: Vec::new(),
+            };
+        }
+        EventFrame::PaneDelta {
+            session,
+            seq,
+            bytes: vec![b'x'; 8],
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn consumer_stalled_for_two_minutes_keeps_its_stream_and_frame_order() {
+        use tokio_tungstenite::tungstenite::Message;
+        const FRAMES: u64 = 6;
+        /// The daemon's release ping interval (`http_liveness::PING_INTERVAL`
+        /// is shortened under test).
+        const SERVER_TICK: Duration = Duration::from_secs(25);
+
+        let (ws, mut server) = duplex_ws(64 * 1024).await;
+        let daemon = tokio::spawn(async move {
+            for seq in 0..FRAMES {
+                let bytes = numbered_pane_frame(seq).encode();
+                server.send(Message::Binary(bytes.into())).await.unwrap();
+            }
+            let start = tokio::time::Instant::now();
+            let mut tick = tokio::time::interval_at(start + SERVER_TICK, SERVER_TICK);
+            let mut heard = true;
+            // Same rule as the daemon: silence between two ticks is death.
+            while start.elapsed() < Duration::from_secs(180) {
+                tokio::select! {
+                    msg = server.next() => match msg {
+                        Some(Ok(_)) => heard = true,
+                        _ => return Err("client went away"),
+                    },
+                    _ = tick.tick() => {
+                        if !std::mem::take(&mut heard) {
+                            return Err("silent peer");
+                        }
+                        server.send(Message::Ping(Vec::new().into())).await.unwrap();
+                    }
+                }
+            }
+            server.send(Message::Close(None)).await.unwrap();
+            Ok(())
+        });
+
+        let (frames, mut rx) = tokio_mpsc::channel(1);
+        let (_ctrl_tx, ctrl) = tokio_mpsc::channel(1);
+        let pump = tokio::spawn(async move {
+            let mode = StreamMode::Attach {
+                session: "s1".into(),
+            };
+            let upstream = Upstream { ctrl, proof: None };
+            pump_attach_inner(ws, &frames, upstream, mode, Some(REMOTE_LIVENESS)).await
+        });
+
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(!pump.is_finished(), "the stream must survive the stall");
+        assert_eq!(rx.len(), 1, "the queue must stay at its capacity");
+        for want in 0..FRAMES {
+            match rx.recv().await {
+                Some(EventFrame::PaneSnapshot { seq, .. } | EventFrame::PaneDelta { seq, .. }) => {
+                    assert_eq!(seq, want)
+                }
+                other => panic!("expected frame {want}, got {other:?}"),
+            }
+        }
+        assert_eq!(daemon.await.unwrap(), Ok(()));
+        assert!(matches!(pump.await.unwrap(), StreamEnd::CleanClose));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_peer_is_detected_while_the_consumer_is_stalled() {
+        use tokio_tungstenite::tungstenite::Message;
+        let (ws, mut server) = duplex_ws(64 * 1024).await;
+        for seq in 0..3 {
+            let bytes = numbered_pane_frame(seq).encode();
+            server.send(Message::Binary(bytes.into())).await.unwrap();
+        }
+        drop(server);
+
+        let start = tokio::time::Instant::now();
+        // Held but never read: the consumer is stalled, not gone.
+        let (frames, _rx) = tokio_mpsc::channel(1);
+        let (_ctrl_tx, ctrl) = tokio_mpsc::channel(1);
+        let mode = StreamMode::Attach {
+            session: "s1".into(),
+        };
+        let upstream = Upstream { ctrl, proof: None };
+        let end = tokio::time::timeout(
+            Duration::from_secs(600),
+            pump_attach_inner(ws, &frames, upstream, mode, Some(REMOTE_LIVENESS)),
+        )
+        .await
+        .expect("a dead peer must end a stalled stream");
+        assert!(matches!(end, StreamEnd::TransportLost(_)), "{end:?}");
+        assert_eq!(start.elapsed(), REMOTE_LIVENESS.ping_every);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unresponsive_peer_is_detected_while_the_consumer_is_stalled() {
+        // Room for one masked empty ping (6 bytes) but not two, and the peer
+        // never reads.
+        let (mut ws, _server) = duplex_ws(8).await;
+        let (frames, _rx) = tokio_mpsc::channel(1);
+        frames.send(EventFrame::Sessions).await.unwrap();
+        let (_ctrl_tx, ctrl) = tokio_mpsc::channel(1);
+        let start = tokio::time::Instant::now();
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(600),
+            send_frame_while_servicing_control(
+                &frames,
+                EventFrame::Sessions,
+                0,
+                &mut ByteBudget::new(STREAM_BYTE_BUDGET),
+                &mut ws,
+                &mut Upstream { ctrl, proof: None },
+                &mut Some(PingTimer::new(REMOTE_LIVENESS)),
+            ),
+        )
+        .await
+        .expect("a dead peer must end a stalled stream");
+        assert!(
+            matches!(delivered, Err(StreamEnd::LivenessTimeout)),
+            "{delivered:?}"
+        );
+        assert_eq!(
+            start.elapsed(),
+            REMOTE_LIVENESS.ping_every * 2 + REMOTE_LIVENESS.read_idle
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pinging_through_a_stall_reads_no_frames_and_keeps_the_byte_budget() {
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut ws, mut server) = duplex_ws(64 * 1024).await;
+        let unread = Message::Binary(numbered_pane_frame(7).encode().into());
+        server.send(unread.clone()).await.unwrap();
+
+        // Plenty of slots: the byte budget is what blocks delivery.
+        let (frames, mut rx) = tokio_mpsc::channel(256);
+        let mut budget = ByteBudget::new(10);
+        let first = budget.reserve(&frames, 6).await.unwrap();
+        first.send(EventFrame::Sessions);
+        let (_ctrl_tx, ctrl) = tokio_mpsc::channel(1);
+        let consumer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            assert_eq!(rx.len(), 1, "nothing may be queued past the budget");
+            assert!(rx.recv().await.is_some());
+            rx
+        });
+
+        let delivered = send_frame_while_servicing_control(
+            &frames,
+            EventFrame::Sessions,
+            6,
+            &mut budget,
+            &mut ws,
+            &mut Upstream { ctrl, proof: None },
+            &mut Some(PingTimer::new(REMOTE_LIVENESS)),
+        )
+        .await;
+        assert!(matches!(delivered, Ok(true)), "{delivered:?}");
+        assert_eq!(budget.queued, 6);
+        assert_eq!(consumer.await.unwrap().len(), 1);
+
+        let heard = tokio::time::timeout(Duration::from_secs(1), server.next()).await;
+        assert!(
+            matches!(heard, Ok(Some(Ok(Message::Ping(_))))),
+            "the peer must hear pings during the stall: {heard:?}"
+        );
+        assert_eq!(
+            ws.next().await.unwrap().unwrap(),
+            unread,
+            "the socket must not be read during the stall"
+        );
     }
 
     #[tokio::test]
@@ -4140,7 +4397,7 @@ mod tests {
                 ctrl: ctrl_rx,
                 proof: None,
             },
-            None,
+            &mut None,
         )
         .await;
 

@@ -317,6 +317,27 @@ live `PaneDelta` frames.
 - **THEN** the client-visible stream still yields `Hello` first, followed by
   the snapshot
 
+### Requirement: A stalled consumer keeps its remote stream alive
+
+While a remote stream's local consumer has no room for the next frame, the
+client pump SHALL keep sending liveness pings on its normal schedule and SHALL
+NOT read further messages from the socket, so backpressure and the per-stream
+byte budget are unchanged. A ping that fails, or that stays blocked for the read
+idle limit, SHALL end the stream with an outcome that reconnects. A missing pong
+MUST NOT end the stream during the stall, because it may be queued behind unread
+frames.
+
+#### Scenario: Consumer pauses for two minutes
+
+- **WHEN** the consumer of a healthy remote stream stops reading for two minutes
+- **THEN** the daemon keeps hearing pings and the stream stays open
+- **AND** the consumer then receives every frame in order
+
+#### Scenario: Peer closes during the stall
+
+- **WHEN** the connection is gone while the consumer is stalled
+- **THEN** the next ping write fails and the stream ends as a lost transport
+
 ### Requirement: Receiving binary event frames are bounded
 
 The receiving binary event decoder SHALL reject any frame whose payload
