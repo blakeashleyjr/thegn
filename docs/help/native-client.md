@@ -227,6 +227,10 @@ The browser stores its token in tab-scoped session storage by default. Treat a
 pairing link as access to the sessions allowed by its scopes, and revoke a link
 that leaks with `thegn pair revoke ID`.
 
+On a touch device, drag one finger to scroll the terminal, the sidebar or an open
+page. Splitters, resize edges and a visible scrollbar follow the finger instead.
+Hold, then drag, to select text; pinch with two fingers to change the text size.
+
 On a touch device, a key row with Esc, Ctrl, Tab and the arrows appears while an
 interactive terminal has the focus. Tap **Ctrl**, then type a letter on the soft
 keyboard to send that Ctrl key: Ctrl then `c` sends Ctrl-C. Ctrl applies to the
