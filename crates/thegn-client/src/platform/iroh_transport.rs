@@ -528,7 +528,7 @@ impl Drop for IrohTransport {
             .session
             .try_lock()
             .ok()
-            .and_then(|mut session| Some((session.connection.take(), session.endpoint.take())));
+            .map(|mut session| (session.connection.take(), session.endpoint.take()));
         let Some((connection, endpoint)) = session else {
             return;
         };
@@ -936,10 +936,10 @@ mod tests {
         }
         assert_eq!(host.connections.lock().unwrap().len(), 1);
 
-        // Advance wall time without advancing monotonic time, as on resume.
+        // Move the recorded wall clock back, as if the machine had slept since.
         let stale = {
             let mut session = t.session.lock().await;
-            session.last_use.as_mut().unwrap().wall += Duration::from_secs(60);
+            session.last_use.as_mut().unwrap().wall -= Duration::from_secs(60);
             session.connection.clone().unwrap()
         };
         assert!(stale.close_reason().is_none());
@@ -1197,7 +1197,7 @@ mod tests {
         let mut ws = t.websocket("/v1/views".into()).await.unwrap();
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        t.session.lock().await.last_use.as_mut().unwrap().wall += Duration::from_secs(60);
+        t.session.lock().await.last_use.as_mut().unwrap().wall -= Duration::from_secs(60);
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(2), ws.recv()).await.unwrap(),
             WsIncoming::Closed { reason, .. } if reason.contains("resumed from suspend")

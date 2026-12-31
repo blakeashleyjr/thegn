@@ -1111,9 +1111,11 @@ async fn a_phone_code_redeemed_over_iroh_authenticates_after_approval() {
     assert_eq!(policy.worktree_count, 1);
     assert!(!policy.capability_ids.is_empty());
 
-    // The code is single use.
+    // The code is single use for any other device. (The same device may retry
+    // until it is approved, which replaces its parked token.)
+    let other_device = ::iroh::SecretKey::from_bytes(&[33; 32]);
     assert!(matches!(
-        pair(&invitation, "my phone", key()).await,
+        pair(&invitation, "my phone", other_device).await,
         Err(ClientError::Http { status: 401, .. })
     ));
 

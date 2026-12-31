@@ -403,7 +403,7 @@ async fn iroh_http(
             .await
             .expect("connect to the direct control endpoint");
         let (mut send, mut recv) = connection.open_bi().await.expect("open control stream");
-        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: thegn\r\n");
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: thegn-iroh\r\n");
         if let Some(token) = token {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }

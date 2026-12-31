@@ -696,9 +696,12 @@ fn phone_endpoint(
         }
         other => other,
     };
-    let serving = serving()?.context(
-        "no running `thegn serve` with an Iroh listener; start `thegn serve --iroh-direct`, or give --endpoint-id with --address or --relay-url",
-    )?;
+    let serving = serving()?.ok_or_else(|| {
+        // The marker lets `user_error_message` show this refusal.
+        anyhow::anyhow!("thegn-refusal:pair-no-iroh-server").context(
+            "no running `thegn serve` with an Iroh listener; start `thegn serve --iroh-direct`, or give --endpoint-id with --address or --relay-url",
+        )
+    })?;
     if let Some(given) = endpoint_id {
         anyhow::ensure!(
             given == serving.endpoint_id,

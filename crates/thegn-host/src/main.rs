@@ -1421,6 +1421,16 @@ fn user_error_message(error: &anyhow::Error) -> String {
     }
     if chain
         .iter()
+        .any(|cause| cause == "thegn-refusal:pair-no-iroh-server")
+    {
+        return concat!(
+            "no running `thegn serve` with an Iroh listener; start `thegn serve --iroh-direct`, ",
+            "or give --endpoint-id with --address or --relay-url"
+        )
+        .to_string();
+    }
+    if chain
+        .iter()
         .any(|cause| cause == "thegn-refusal:foreign-daemon-scope")
     {
         return "The pane daemon belongs to a different state directory; select the matching state directory and retry.".to_string();
@@ -1944,6 +1954,15 @@ mod user_error_tests {
         let message = user_error_message(&error);
         assert!(message.contains("serve.iroh.relay"), "{message}");
         assert!(message.contains("--iroh-direct"), "{message}");
+        assert!(!message.contains("thegn-refusal:"), "{message}");
+    }
+
+    #[test]
+    fn pair_without_an_iroh_server_names_the_way_forward() {
+        let error = anyhow::anyhow!("thegn-refusal:pair-no-iroh-server").context("no server");
+        let message = user_error_message(&error);
+        assert!(message.contains("--iroh-direct"), "{message}");
+        assert!(message.contains("--endpoint-id"), "{message}");
         assert!(!message.contains("thegn-refusal:"), "{message}");
     }
 

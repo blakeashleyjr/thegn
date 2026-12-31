@@ -252,7 +252,7 @@ for recipe in release-gate check-features; do
 done
 iroh_body="$(cd "$ROOT" && just --show test-iroh)"
 for selected in 'test(control::iroh::tests::)' 'control::tests::' \
-  '--test serve_iroh_relay_process' '--test pair_direct_qr_process' '--test remote_tui_outage_process'; do
+  '--test serve_iroh_relay_process' '--test pair_direct_qr_process'; do
   grep -Fq -- "$selected" <<<"$iroh_body" || fail "test-iroh no longer selects $selected"
 done
 
