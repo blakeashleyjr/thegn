@@ -44,6 +44,8 @@ worktree fails, the daemon SHALL roll the worktree back and report the failure, 
 SHALL NOT report success, or fail a later step, for a worktree that exists on disk but not in the
 registry. If rollback also fails, the caller-visible error SHALL say rollback failed and identify
 the path that may still contain the checkout, without exposing raw database diagnostics.
+The requested execution environment pin SHALL be written in the same transaction as the
+registration, so a failed pin takes the same rollback.
 
 #### Scenario: The registry write fails
 
@@ -54,3 +56,26 @@ the path that may still contain the checkout, without exposing raw database diag
 
 - **WHEN** the worktree registry write fails and rollback cannot remove the checkout
 - **THEN** the create fails with a safe recovery summary naming the path that may remain
+
+#### Scenario: The environment pin cannot be written
+
+- **WHEN** a create names an execution environment and its pin cannot be written
+- **THEN** the create fails, the worktree is removed and no registry row remains
+
+### Requirement: worktrees.create reports incomplete setup
+
+A successful `worktrees.create` reply SHALL carry `warnings`, a list of `{kind, message}`, when an
+optional setup step did not complete, and SHALL omit the field when every step completed. The kinds
+SHALL be `submodules`, `issue_link`, `folder` and `post_create_hook`, each with one fixed message
+that never contains the underlying error. The other reply fields SHALL be unchanged.
+
+#### Scenario: A submodule or issue link fails
+
+- **WHEN** the worktree is created and registered but its submodules cannot be initialized, or its
+  issue link cannot be written
+- **THEN** the create succeeds and `warnings` holds an entry of kind `submodules` or `issue_link`
+
+#### Scenario: Setup completes
+
+- **WHEN** every setup step completes
+- **THEN** the reply has no `warnings` field

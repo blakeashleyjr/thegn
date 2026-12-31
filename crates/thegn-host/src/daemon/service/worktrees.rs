@@ -219,7 +219,7 @@ impl DaemonService {
     pub(super) fn worktree_create_impl(
         &self,
         req: thegn_svc::control::WorktreeCreateReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeCreateReply>> {
         let cfg = self.config.clone();
         Box::pin(async move {
             if let Some(branch) = req.branch.as_deref() {
@@ -375,9 +375,12 @@ impl DaemonService {
             let wt_str = path.to_string_lossy().into_owned();
             let root_s = root.to_string_lossy().into_owned();
             let (wt_w, root_w) = (wt_str.clone(), root_s.clone());
-            tokio::task::spawn_blocking(move || {
+            let env_name = req.env_name.clone();
+            let warnings = tokio::task::spawn_blocking(move || {
                 use thegn_core::store::{WorkspaceStore, WorktreeAuxStore};
                 use thegn_core::worktree as wt;
+                use thegn_svc::control::{WorktreeCreateWarning, WorktreeCreateWarningKind};
+                let mut warnings: Vec<WorktreeCreateWarning> = Vec::new();
                 let _reservation = _reservation;
                 let (cfg, root, path, branch) = (&cfg3, &root3, &path3, &branch3);
                 let pre = crate::worktree_lifecycle::run_event_with_approvals(
@@ -405,6 +408,7 @@ impl DaemonService {
                 })?;
                 if let Err(e) = crate::git_worktree::initialize(cfg, root, path, None) {
                     tracing::warn!(target: "thegn::worktree_create", error = %e, "submodule initialization failed");
+                    warnings.push(WorktreeCreateWarningKind::Submodules.into());
                 }
                 // Re-read the trust approvals after the slow add: one revoked in the
                 // meantime must not still run PostCreate. Deny-all on any failure.
@@ -433,23 +437,37 @@ impl DaemonService {
                 // worktree back (after the DB lock is released: the rollback runs
                 // git) and reports the path, instead of handing the caller an
                 // error for a worktree that exists on disk but not in the registry.
+                // The env pin shares the registration's transaction, so a pin that
+                // cannot be written takes that same path and leaves no row.
                 let registered = {
                     let db = db.lock().expect("daemon db lock");
                     let tab = thegn_core::repo::branch_tab(&slug, branch);
-                    db.put_worktree(&tab, &root_w, &wt_w, branch, None, None)
-                        .map(|_| {
-                            if let Some(id) = &issue {
-                                let _ = db.link_issue(&wt_w, id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                            }
-                            if let Some(warning) = crate::cmd::wt::file_configured_default(
-                                &db,
-                                cfg.default_folder.as_deref(),
-                                &root_w,
-                                &wt_w,
-                            ) {
-                                tracing::warn!(target: "thegn::worktree_create", "{warning}");
-                            }
-                        })
+                    let written = db.transaction_immediate(|db| {
+                        db.put_worktree(&tab, &root_w, &wt_w, branch, None, None)?;
+                        match env_name.as_deref() {
+                            Some(env_name) => db.set_worktree_env(&wt_w, env_name),
+                            None => Ok(()),
+                        }
+                    });
+                    written.map(|()| {
+                        // best-effort: the link is a cache write; git/forge
+                        // stays the source of truth.
+                        if let Some(id) = &issue
+                            && let Err(e) = db.link_issue(&wt_w, id)
+                        {
+                            tracing::warn!(target: "thegn::worktree_create", error = %e, "issue link not recorded");
+                            warnings.push(WorktreeCreateWarningKind::IssueLink.into());
+                        }
+                        if let Some(warning) = crate::cmd::wt::file_configured_default(
+                            &db,
+                            cfg.default_folder.as_deref(),
+                            &root_w,
+                            &wt_w,
+                        ) {
+                            tracing::warn!(target: "thegn::worktree_create", "{warning}");
+                            warnings.push(WorktreeCreateWarningKind::Folder.into());
+                        }
+                    })
                 };
                 if registered.is_err() {
                     let rollback_failed = crate::worktree_lifecycle::rollback_remove(
@@ -474,32 +492,26 @@ impl DaemonService {
                     )
                 {
                     tracing::warn!(target: "thegn::worktree_create", error = %e, "post_create hook not scheduled");
+                    warnings.push(WorktreeCreateWarningKind::PostCreateHook.into());
                 }
-                Ok(())
+                Ok(warnings)
             })
             .await
             .map_err(join)?
             .map_err(worktree_create_control_error)?;
-            if let Some(env_name) = req.env_name.as_deref() {
-                let path = wt_str.clone();
-                let env_name = env_name.to_string();
-                self.with_db(move |db| {
-                    use thegn_core::store::WorkspaceStore;
-                    db.set_worktree_env(&path, &env_name)?;
-                    Ok(())
-                })
-                .await?;
-            }
             // A new worktree changes what `worktrees` lists and which panel
             // ids exist, whether or not anyone follows `worktrees`.
             self.views.roster_changed();
-            Ok(thegn_svc::control::WorktreeInfo {
-                id: crate::daemon::views::worktree_id(&wt_str),
-                path: wt_str,
-                branch,
-                repo_root: root_s,
-                location: String::new(),
-                created_at: now_ms() / 1000,
+            Ok(thegn_svc::control::WorktreeCreateReply {
+                worktree: thegn_svc::control::WorktreeInfo {
+                    id: crate::daemon::views::worktree_id(&wt_str),
+                    path: wt_str,
+                    branch,
+                    repo_root: root_s,
+                    location: String::new(),
+                    created_at: now_ms() / 1000,
+                },
+                warnings,
             })
         })
     }

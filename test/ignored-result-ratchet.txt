@@ -175,7 +175,6 @@ crates/thegn-host/src/daemon/service.rs
 # THE-4491 moved these existing ignored-result pins out of daemon/service.rs;
 # this adds no ignored-result debt.
 crates/thegn-host/src/daemon/service/sessions.rs
-crates/thegn-host/src/daemon/service/worktrees.rs
 # THE-4500 moved these two best-effort CI cache write-throughs out of
 # daemon/service.rs; the forge stays the source of truth.
 crates/thegn-host/src/daemon/service/ci.rs

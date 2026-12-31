@@ -622,7 +622,7 @@ impl ControlApi for FakeApi {
     fn worktree_create(
         &self,
         req: crate::control::WorktreeCreateReq,
-    ) -> BoxFuture<'_, ControlResult<crate::control::WorktreeInfo>> {
+    ) -> BoxFuture<'_, ControlResult<crate::control::WorktreeCreateReply>> {
         self.record(&format!(
             "worktree_create:{:?}:{:?}:{:?}",
             req.repo, req.issue, req.branch
@@ -645,13 +645,16 @@ impl ControlApi for FakeApi {
                 "backend vanished".into(),
             ))
         } else {
-            Ok(crate::control::WorktreeInfo {
-                id: String::new(),
-                path: "/w/new".into(),
-                branch: req.branch.unwrap_or_else(|| "feature-x".into()),
-                repo_root: "/r".into(),
-                location: String::new(),
-                created_at: 9,
+            Ok(crate::control::WorktreeCreateReply {
+                worktree: crate::control::WorktreeInfo {
+                    id: String::new(),
+                    path: "/w/new".into(),
+                    branch: req.branch.unwrap_or_else(|| "feature-x".into()),
+                    repo_root: "/r".into(),
+                    location: String::new(),
+                    created_at: 9,
+                },
+                warnings: Vec::new(),
             })
         };
         Box::pin(async move {

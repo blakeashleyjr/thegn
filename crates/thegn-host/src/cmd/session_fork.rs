@@ -76,7 +76,8 @@ pub(crate) async fn run(
                 ..Default::default()
             })
             .await
-            .context("create fork worktree")?;
+            .context("create fork worktree")?
+            .worktree;
         let new_root = PathBuf::from(&created.path);
         let old_root = Path::new(source_wt);
         final_cwd = Some(remap_fork_cwd(

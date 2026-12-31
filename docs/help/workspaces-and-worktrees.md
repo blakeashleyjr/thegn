@@ -140,6 +140,13 @@ the default asynchronous `post_create` work before its completion event; a
 post-create job before returning, while daemon creation reports the existing
 worktree response and completes post-create asynchronously.
 
+A `worktrees.create` reply lists setup that did not complete in `warnings`, as
+`{kind, message}` entries: `submodules`, `issue_link`, `folder` or
+`post_create_hook`. The worktree still exists and is registered; the daemon log
+has the reason. The field is absent when everything completed. If the requested
+execution environment cannot be recorded, the create fails and the worktree is
+removed.
+
 `thegn wt new <name> --exact-branch` uses `<name>` verbatim as the branch (no configured prefix or numbering) and refuses an existing branch.
 
 `thegn wt new --batch lanes.txt` creates several worktrees sequentially. Each

@@ -8,4 +8,5 @@
 - [x] 1.4 `sessions.search` bounds each actor round trip and reports skipped actors as truncation
 - [x] 1.5 `worktrees.create` rolls back and reports a failed registry write
 - [x] 1.6 Verify `[daemon] input_hold_*` range checks (finding dropped: schema bounds and validation tests already cover them)
+- [x] 1.8 `worktrees.create` reports incomplete setup in `warnings` and pins the env with the registration (THE-5365)
 - [ ] 1.7 Run centralized compile and regression verification for the implementation and review fixes

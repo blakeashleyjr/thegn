@@ -84,7 +84,7 @@ macro_rules! for_each_control_route {
             worktrees_list [] GET "worktrees.list" "/v1/worktrees",
                 () => "—", Value => "{worktrees:[WorktreeInfo]}";
             worktrees_create [] POST "worktrees.create" "/v1/worktrees",
-                WorktreeCreateReq => "WorktreeCreateReq", WorktreeInfo => "WorktreeInfo";
+                WorktreeCreateReq => "WorktreeCreateReq", WorktreeCreateReply => "WorktreeCreateReply";
             folders_assign [] POST "folders.assign" "/v1/worktrees/folder",
                 FolderAssignReq => "FolderAssignReq", Value => "{ok}";
             worktrees_sandbox_profile [] GET "worktrees.sandbox_profile" "/v1/worktrees/sandbox-profile",

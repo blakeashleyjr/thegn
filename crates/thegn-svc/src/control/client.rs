@@ -1997,7 +1997,7 @@ impl ControlClient {
     pub async fn worktree_create(
         &self,
         req: &super::WorktreeCreateReq,
-    ) -> Result<super::WorktreeInfo> {
+    ) -> Result<super::WorktreeCreateReply> {
         let v = self
             .request_long("POST", "/v1/worktrees", Some(serde_json::to_value(req)?))
             .await?;

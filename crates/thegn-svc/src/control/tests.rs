@@ -667,7 +667,7 @@ impl ControlApi for FakeApi {
     fn worktree_create(
         &self,
         req: super::WorktreeCreateReq,
-    ) -> BoxFuture<'_, ControlResult<super::WorktreeInfo>> {
+    ) -> BoxFuture<'_, ControlResult<super::WorktreeCreateReply>> {
         self.record(&format!(
             "worktree_create:{:?}:{:?}:{:?}",
             req.repo, req.issue, req.branch
@@ -688,13 +688,16 @@ impl ControlApi for FakeApi {
             // A 503 that does not say `retryable`: the effect is uncertain.
             Err(super::ControlError::Unavailable("backend vanished".into()))
         } else {
-            Ok(super::WorktreeInfo {
-                id: String::new(),
-                path: "/w/new".into(),
-                branch: req.branch.unwrap_or_else(|| "feature-x".into()),
-                repo_root: "/r".into(),
-                location: String::new(),
-                created_at: 9,
+            Ok(super::WorktreeCreateReply {
+                worktree: super::WorktreeInfo {
+                    id: String::new(),
+                    path: "/w/new".into(),
+                    branch: req.branch.unwrap_or_else(|| "feature-x".into()),
+                    repo_root: "/r".into(),
+                    location: String::new(),
+                    created_at: 9,
+                },
+                warnings: Vec::new(),
             })
         };
         Box::pin(async move {

@@ -4075,7 +4075,7 @@ impl ControlApi for DaemonService {
     fn worktree_create(
         &self,
         req: thegn_svc::control::WorktreeCreateReq,
-    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeCreateReply>> {
         self.worktree_create_impl(req)
     }
 
@@ -8618,7 +8618,11 @@ mod integration_tests {
             .expect("create worktree");
 
         assert_eq!(
-            svc.db.lock().unwrap().worktree_env(&info.path).unwrap(),
+            svc.db
+                .lock()
+                .unwrap()
+                .worktree_env(&info.worktree.path)
+                .unwrap(),
             Some("build".into())
         );
     }

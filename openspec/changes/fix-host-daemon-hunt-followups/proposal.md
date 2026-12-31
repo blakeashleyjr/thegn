@@ -27,6 +27,8 @@ schema bound is already enforced by strict duration validation and by `config va
   reply as truncated.
 - `worktrees.create` treats the registry write as part of the create: a failure rolls the worktree
   back and is reported.
+- `worktrees.create` writes the env pin with the registration and lists other incomplete setup in an
+  optional `warnings` reply field (THE-5365).
 
 ## Impact
 

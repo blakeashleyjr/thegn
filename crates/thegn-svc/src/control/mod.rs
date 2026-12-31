@@ -93,7 +93,8 @@ pub use thegn_core::control_dto::{
     SearchQueryReply, SearchQueryReq, SearchReplaceReply, SearchReplaceReq, SearchResultRow,
     SessionActivityEvent, SessionInfo, SessionProgram, SidebarReorderReq, SplitDir, WaitCondition,
     WaitOutcome, WorkspaceAddReq, WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq,
-    WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
+    WorktreeCreateReply, WorktreeCreateWarning, WorktreeCreateWarningKind, WorktreeInfo,
+    WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
 };
 pub use thegn_core::control_dto::{AgentRunReply, AgentRunReq};
 pub use thegn_core::control_dto::{
@@ -2013,7 +2014,7 @@ pub trait ControlApi: Send + Sync + 'static {
     fn worktree_create(
         &self,
         _req: WorktreeCreateReq,
-    ) -> BoxFuture<'_, ControlResult<WorktreeInfo>> {
+    ) -> BoxFuture<'_, ControlResult<WorktreeCreateReply>> {
         Box::pin(async {
             Err(ControlError::Unimplemented(
                 "worktree creation is not available",

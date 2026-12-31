@@ -143,7 +143,11 @@ async fn worktree_create_persists_the_selected_execution_env() {
         .expect("create worktree");
 
     assert_eq!(
-        svc.db.lock().unwrap().worktree_env(&info.path).unwrap(),
+        svc.db
+            .lock()
+            .unwrap()
+            .worktree_env(&info.worktree.path)
+            .unwrap(),
         Some("build".into())
     );
 }
@@ -244,6 +248,178 @@ async fn worktree_create_rolls_back_when_registration_fails() {
         }
         other => panic!("rollback failure must reach the caller safely: {other:?}"),
     }
+}
+
+/// A repository with one commit holding `files`.
+fn committed_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (dir, path) = git_worktree();
+    for (name, text) in files {
+        std::fs::write(path.join(name), text).unwrap();
+    }
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        assert!(thegn_core::util::git_ok(&path, args), "git {args:?}");
+    }
+    (dir, path)
+}
+
+/// Run `sql` against a daemon database file that `svc` then serves.
+fn use_db_with(svc: &mut DaemonService, sql: &str) -> tempfile::TempDir {
+    let state = tempfile::tempdir().unwrap();
+    let db_path = state.path().join("daemon.db");
+    svc.db = Arc::new(Mutex::new(Db::open_at(&db_path).unwrap()));
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+    state
+}
+
+fn create_req(repo: &std::path::Path, branch: &str) -> thegn_svc::control::WorktreeCreateReq {
+    thegn_svc::control::WorktreeCreateReq {
+        repo: Some(repo.to_string_lossy().into_owned()),
+        branch: Some(branch.into()),
+        ..Default::default()
+    }
+}
+
+fn warning_kinds(
+    reply: &thegn_svc::control::WorktreeCreateReply,
+) -> Vec<thegn_svc::control::WorktreeCreateWarningKind> {
+    for warning in &reply.warnings {
+        assert_eq!(warning.message, warning.kind.message());
+    }
+    reply.warnings.iter().map(|w| w.kind).collect()
+}
+
+#[tokio::test]
+async fn worktree_create_without_problems_has_no_warnings() {
+    let _state = crate::daemon::support::IsolatedState::new();
+    let (_dir, repo) = committed_repo(&[]);
+    let (svc, _rx) = service(0);
+    let reply = svc
+        .worktree_create(create_req(&repo, "clean"))
+        .await
+        .unwrap();
+    assert_eq!(warning_kinds(&reply), []);
+    let wire = serde_json::to_value(&reply).unwrap();
+    assert!(wire.get("warnings").is_none(), "{wire}");
+    assert_eq!(wire["path"], reply.worktree.path);
+}
+
+#[tokio::test]
+async fn worktree_create_reports_uninitialized_submodules() {
+    let _state = crate::daemon::support::IsolatedState::new();
+    // Never approved, so initialization is refused before any fetch.
+    let (_dir, repo) = committed_repo(&[(
+        ".gitmodules",
+        "[submodule \"lib\"]\n\tpath = lib\n\turl = https://example.invalid/lib.git\n",
+    )]);
+    let (svc, _rx) = service(0);
+    let reply = svc
+        .worktree_create(create_req(&repo, "subs"))
+        .await
+        .unwrap();
+    assert_eq!(
+        warning_kinds(&reply),
+        [thegn_svc::control::WorktreeCreateWarningKind::Submodules]
+    );
+    assert!(std::path::Path::new(&reply.worktree.path).is_dir());
+}
+
+#[tokio::test]
+async fn worktree_create_reports_a_failed_issue_link() {
+    let _state = crate::daemon::support::IsolatedState::new();
+    let (_dir, repo) = committed_repo(&[]);
+    let (mut svc, _rx) = service(0);
+    let _db = use_db_with(
+        &mut svc,
+        "CREATE TRIGGER refuse_links BEFORE INSERT ON issue_links
+             BEGIN SELECT RAISE(ABORT, 'link write refused'); END;",
+    );
+    let reply = svc
+        .worktree_create(thegn_svc::control::WorktreeCreateReq {
+            issue: Some("linear:THE-1".into()),
+            ..create_req(&repo, "linked")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        warning_kinds(&reply),
+        [thegn_svc::control::WorktreeCreateWarningKind::IssueLink]
+    );
+    assert!(!format!("{reply:?}").contains("link write refused"));
+}
+
+#[tokio::test]
+async fn worktree_create_reports_an_unapplied_default_folder() {
+    let _state = crate::daemon::support::IsolatedState::new();
+    let (_dir, repo) = committed_repo(&[]);
+    let config = thegn_core::config::Config {
+        default_folder: Some("x".repeat(65)),
+        ..Default::default()
+    };
+    let (svc, _rx) = service_with_config(0, config);
+    let reply = svc
+        .worktree_create(create_req(&repo, "filed"))
+        .await
+        .unwrap();
+    assert_eq!(
+        warning_kinds(&reply),
+        [thegn_svc::control::WorktreeCreateWarningKind::Folder]
+    );
+}
+
+/// The env pin is part of the registration: when it cannot be written, neither
+/// a checkout nor a registry row is left for a retry to duplicate.
+#[tokio::test]
+async fn worktree_create_rolls_back_when_the_env_pin_fails() {
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::daemon::support::IsolatedState::new();
+    let (_dir, repo) = committed_repo(&[]);
+    let mut config = thegn_core::config::Config::default();
+    config.env.insert("build".into(), Default::default());
+    let expected =
+        thegn_core::worktree::allocate_worktree_path(&repo, "pin-fails", &config).unwrap();
+    let (mut svc, _rx) = service_with_config(0, config);
+    let _db = use_db_with(
+        &mut svc,
+        "CREATE TRIGGER refuse_env BEFORE UPDATE OF env_name ON worktrees
+             BEGIN SELECT RAISE(ABORT, 'env write refused'); END;",
+    );
+    let result = svc
+        .worktree_create(thegn_svc::control::WorktreeCreateReq {
+            env_name: Some("build".into()),
+            ..create_req(&repo, "pin-fails")
+        })
+        .await;
+    match &result {
+        Err(ControlError::FailedPrecondition(message)) => {
+            assert!(message.contains("rollback completed"), "{message}");
+            assert!(
+                message.contains(&expected.display().to_string()),
+                "{message}"
+            );
+        }
+        other => panic!("a failed env pin must fail the create: {other:?}"),
+    }
+    assert!(!expected.exists(), "the checkout is rolled back");
+    assert!(
+        svc.db.lock().unwrap().worktrees().unwrap().is_empty(),
+        "no registry row outlives the rollback"
+    );
 }
 
 fn folder_req(

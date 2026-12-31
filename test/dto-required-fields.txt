@@ -589,6 +589,12 @@ schema.WorkspaceInfo.repo_path
 schema.WorkspaceRemoveReply.repo
 schema.WorkspaceRemoveReply.sessions_killed
 schema.WorkspaceRemoveReq.repo
+schema.WorktreeCreateReply.branch
+schema.WorktreeCreateReply.created_at
+schema.WorktreeCreateReply.path
+schema.WorktreeCreateReply.repo_root
+schema.WorktreeCreateWarning.kind
+schema.WorktreeCreateWarning.message
 schema.WorktreeInfo.branch
 schema.WorktreeInfo.created_at
 schema.WorktreeInfo.path

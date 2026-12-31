@@ -172,6 +172,44 @@
         "x-thegn-stability": "stable"
       }
     },
+    "/v1/agents/run": {
+      "post": {
+        "operationId": "agents_run",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentRunReply"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Launch one headless agent in a sandboxed worktree and record its durable dispatch",
+        "tags": [
+          "agents"
+        ],
+        "x-thegn-capability": "agents.run",
+        "x-thegn-scope": "write",
+        "x-thegn-stability": "stable",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentRunReq"
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/approvals/answer": {
       "post": {
         "operationId": "approvals_answer",
@@ -5200,7 +5238,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/WorktreeInfo"
+                  "$ref": "#/components/schemas/WorktreeCreateReply"
                 }
               }
             }
@@ -8107,6 +8145,97 @@
           }
         },
         "description": "The `worktrees.create` verb payload (THE-57). Creates a worktree, optionally\nfrom a tracker issue — deriving the branch from the issue's provider hint and\nlinking the issue to the new worktree — the headless twin of the `D` key's\ndispatch pipeline, sharing the same branch-derivation rule so the two cannot\ndrift."
+      },
+      "WorktreeCreateReply": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable opaque identity derived from the registered path. Additive so\nolder daemon responses still decode.",
+            "default": ""
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path (the session `worktree` hint / `open_worktree` argument)."
+          },
+          "branch": {
+            "type": "string"
+          },
+          "repo_root": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string",
+            "description": "Remote-location descriptor (JSON) for a remote worktree; empty = local.",
+            "default": ""
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds (the DB's `created_at`)."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorktreeCreateWarning"
+            },
+            "description": "Setup steps that did not complete. Omitted when there are none."
+          }
+        },
+        "required": [
+          "path",
+          "branch",
+          "repo_root",
+          "created_at"
+        ],
+        "description": "The `worktrees.create` reply: the created worktree's own fields, plus what\ndid not complete. The worktree exists and is registered either way."
+      },
+      "WorktreeCreateWarning": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/WorktreeCreateWarningKind"
+          },
+          "message": {
+            "type": "string",
+            "description": "Fixed human-readable text for `kind`."
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ],
+        "description": "One setup step that did not complete for a worktree that was created."
+      },
+      "WorktreeCreateWarningKind": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "submodules",
+            "description": "The checkout's submodules were not initialized."
+          },
+          {
+            "type": "string",
+            "const": "issue_link",
+            "description": "The requested issue was not linked to the worktree."
+          },
+          {
+            "type": "string",
+            "const": "folder",
+            "description": "The configured default folder was not applied."
+          },
+          {
+            "type": "string",
+            "const": "post_create_hook",
+            "description": "The background `post_create` hook was not started."
+          },
+          {
+            "type": "string",
+            "const": "unknown",
+            "description": "A kind this build does not know, sent by a newer daemon."
+          }
+        ],
+        "description": "Which optional setup step of `worktrees.create` did not complete."
       },
       "FolderAssignReq": {
         "type": "object",
@@ -12631,6 +12760,97 @@
           "allow"
         ],
         "description": "`workers.approve` request (operator only)."
+      },
+      "AgentRunReq": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "issue_id": {
+            "type": "string",
+            "description": "The tracker issue id the lane works on."
+          },
+          "repo": {
+            "type": "string",
+            "description": "The registered workspace the issue belongs to."
+          },
+          "stage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A `[[pipeline.stages]]` name. Default: the first configured stage.",
+            "default": null
+          },
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A configured `[[agents]]` name. Default: the stage's agent.",
+            "default": null
+          },
+          "prompt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Task text added after the stage's own prompt, at most 64 KiB.",
+            "default": null
+          },
+          "worktree": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The absolute path of a registered worktree to run in.",
+            "default": null
+          },
+          "new_worktree": {
+            "type": "boolean",
+            "description": "Create a worktree for the issue and run there.",
+            "default": false
+          }
+        },
+        "required": [
+          "issue_id",
+          "repo"
+        ],
+        "description": "`agents.run`: the Lead starts one lane for an issue. The daemon chooses the\npath of a new worktree and the command, so no field carries one; any other\nfield is refused. Exactly one of `worktree` and `new_worktree`."
+      },
+      "AgentRunReply": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "Always `running`: the call does not wait for the agent to finish."
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "dispatch_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The lane's row on the dispatch roster."
+          },
+          "worktree": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "session_id",
+          "dispatch_id",
+          "worktree",
+          "branch",
+          "stage"
+        ],
+        "description": "Reply of `agents.run`: the lane is running."
       },
       "OverviewRequest": {
         "type": "object",

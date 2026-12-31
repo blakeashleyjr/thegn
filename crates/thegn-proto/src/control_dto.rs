@@ -451,6 +451,66 @@ pub struct WorktreeInfo {
     pub created_at: i64,
 }
 
+/// Which optional setup step of `worktrees.create` did not complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeCreateWarningKind {
+    /// The checkout's submodules were not initialized.
+    Submodules,
+    /// The requested issue was not linked to the worktree.
+    IssueLink,
+    /// The configured default folder was not applied.
+    Folder,
+    /// The background `post_create` hook was not started.
+    PostCreateHook,
+    /// A kind this build does not know, sent by a newer daemon.
+    #[serde(other)]
+    Unknown,
+}
+
+impl WorktreeCreateWarningKind {
+    /// The fixed text sent for this kind. It never carries the underlying
+    /// error, which stays in the daemon log.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Submodules => "submodules were not initialized; the daemon log has the reason",
+            Self::IssueLink => "the issue was not linked to the worktree",
+            Self::Folder => "the configured default folder was not applied",
+            Self::PostCreateHook => "the post_create hook was not started",
+            Self::Unknown => "part of the worktree setup did not complete",
+        }
+    }
+}
+
+/// One setup step that did not complete for a worktree that was created.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeCreateWarning {
+    pub kind: WorktreeCreateWarningKind,
+    /// Fixed human-readable text for `kind`.
+    pub message: String,
+}
+
+impl From<WorktreeCreateWarningKind> for WorktreeCreateWarning {
+    fn from(kind: WorktreeCreateWarningKind) -> Self {
+        Self {
+            kind,
+            message: kind.message().to_string(),
+        }
+    }
+}
+
+/// The `worktrees.create` reply: the created worktree's own fields, plus what
+/// did not complete. The worktree exists and is registered either way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorktreeCreateReply {
+    #[serde(flatten)]
+    pub worktree: WorktreeInfo,
+    /// Setup steps that did not complete. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<WorktreeCreateWarning>,
+}
+
 /// One daemon-owned session (= one PTY + emulator). The compositor's tab/pane
 /// layout stays client-side; the daemon's registry is flat.
 ///
@@ -2212,6 +2272,71 @@ mod program_tests {
 
     /// Old clients and daemons never send or know `program`/`parent_session`;
     /// both stay absent on the wire and default on the way in.
+    #[test]
+    fn worktree_create_reply_only_adds_warnings_to_the_worktree() {
+        let worktree = WorktreeInfo {
+            id: "w1".into(),
+            path: "/w/new".into(),
+            branch: "feature-x".into(),
+            repo_root: "/r".into(),
+            location: String::new(),
+            created_at: 9,
+        };
+        let clean = WorktreeCreateReply {
+            worktree: worktree.clone(),
+            warnings: Vec::new(),
+        };
+        // Byte-for-byte the reply that predates `warnings`.
+        assert_eq!(
+            serde_json::to_string(&clean).unwrap(),
+            serde_json::to_string(&worktree).unwrap()
+        );
+
+        let kinds = [
+            (WorktreeCreateWarningKind::Submodules, "submodules"),
+            (WorktreeCreateWarningKind::IssueLink, "issue_link"),
+            (WorktreeCreateWarningKind::Folder, "folder"),
+            (
+                WorktreeCreateWarningKind::PostCreateHook,
+                "post_create_hook",
+            ),
+        ];
+        let warned = WorktreeCreateReply {
+            worktree: worktree.clone(),
+            warnings: kinds.iter().map(|(kind, _)| (*kind).into()).collect(),
+        };
+        let wire = serde_json::to_value(&warned).unwrap();
+        for (index, (kind, name)) in kinds.iter().enumerate() {
+            assert_eq!(
+                wire["warnings"][index],
+                serde_json::json!({ "kind": name, "message": kind.message() })
+            );
+        }
+        // An older client reads the new reply as the worktree it always was.
+        assert_eq!(
+            serde_json::from_value::<WorktreeInfo>(wire.clone()).unwrap(),
+            worktree
+        );
+        assert_eq!(
+            serde_json::from_value::<WorktreeCreateReply>(wire).unwrap(),
+            warned
+        );
+        // This client reads an older daemon's reply, and a newer daemon's kind.
+        let mut other = serde_json::to_value(&worktree).unwrap();
+        assert_eq!(
+            serde_json::from_value::<WorktreeCreateReply>(other.clone()).unwrap(),
+            clean
+        );
+        other["warnings"] = serde_json::json!([{ "kind": "later", "message": "m" }]);
+        assert_eq!(
+            serde_json::from_value::<WorktreeCreateReply>(other)
+                .unwrap()
+                .warnings[0]
+                .kind,
+            WorktreeCreateWarningKind::Unknown
+        );
+    }
+
     #[test]
     fn the_new_open_fields_are_additive_on_the_wire() {
         let old: OpenSpec = serde_json::from_str(r#"{"argv":["sh"],"rows":24,"cols":80}"#).unwrap();
