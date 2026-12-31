@@ -1895,12 +1895,268 @@ fn feed_touch(
     r: &mut Rig,
     recognizer: &mut crate::platform_touch::TouchRecognizer,
     event: crate::platform_touch::TouchEvent,
-) {
-    if let Some(gesture) = recognizer.feed(event) {
+) -> Vec<Effect> {
+    let mut fx = Vec::new();
+    if let Some(gesture) = crate::platform_touch::feed_app(recognizer, &r.app, event) {
         let (events, _) = crate::platform_touch::gesture_events(gesture);
         for event in events {
-            r.app.update(event);
+            fx.extend(r.app.update(event));
         }
+    }
+    fx
+}
+
+/// Slide one finger from `from` by `by` in small steps and lift it.
+fn swipe(r: &mut Rig, from: (f32, f32), by: (f32, f32)) -> Vec<Effect> {
+    use crate::platform_touch::{TouchEvent, TouchRecognizer};
+    const STEPS: u64 = 20;
+    let mut touch = TouchRecognizer::new(r.app.scale);
+    let (x, y) = from;
+    let mut fx = feed_touch(
+        r,
+        &mut touch,
+        TouchEvent::Start {
+            id: 1,
+            x,
+            y,
+            at_ms: 0,
+        },
+    );
+    for step in 1..=STEPS {
+        let part = step as f32 / STEPS as f32;
+        let (x, y) = (from.0 + by.0 * part, from.1 + by.1 * part);
+        let at_ms = step * 5;
+        fx.extend(feed_touch(
+            r,
+            &mut touch,
+            TouchEvent::Move { id: 1, x, y, at_ms },
+        ));
+    }
+    let (x, y) = (from.0 + by.0, from.1 + by.1);
+    let at_ms = STEPS * 5 + 5;
+    fx.extend(feed_touch(
+        r,
+        &mut touch,
+        TouchEvent::End { id: 1, x, y, at_ms },
+    ));
+    r.frame();
+    fx
+}
+
+fn middle(r: thegn_gfx::Rect) -> (f32, f32) {
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// A touch rig with one interactive pane that has scrollback.
+fn touch_terminal() -> (Rig, thegn_ui_core::PaneId) {
+    let mut r = Rig::new();
+    r.app.update(UiEvent::TouchDevice(true));
+    r.act(UiAction::NewSession);
+    let id = r.app.tabs[0].focus;
+    r.app.update(UiEvent::Net(NetEvent::PaneSession {
+        pane: id,
+        session: "s".into(),
+    }));
+    let lines: String = (0..200).map(|i| format!("line {i}\r\n")).collect();
+    pane_output(&mut r, id, lines.as_bytes());
+    (r, id)
+}
+
+fn pane_output(r: &mut Rig, id: thegn_ui_core::PaneId, bytes: &[u8]) {
+    r.app.panes[&id].term.feed(bytes);
+    r.app.panes[&id].term.publish();
+    r.app.panes[&id].term.mark_dirty();
+    r.frame();
+}
+
+fn sent_input(fx: &[Effect]) -> Vec<u8> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Net(NetCmd::Input { bytes, .. }) => Some(bytes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn one_finger_scrolls_the_terminal_and_never_taps() {
+    let (mut r, id) = touch_terminal();
+    r.act(UiAction::FocusSidebar);
+    r.frame();
+    let from = middle(r.app.layout().panes[0].content);
+    let fx = swipe(&mut r, from, (0.0, -200.0));
+    assert!(r.app.panes[&id].scrolled > 0);
+    assert!(
+        r.app.focus == crate::app::Focus::Sidebar,
+        "a tap would have focused the pane"
+    );
+    assert!(sent_input(&fx).is_empty());
+}
+
+#[test]
+fn one_finger_sends_wheel_events_to_a_program_that_asked_for_the_mouse() {
+    let (mut r, id) = touch_terminal();
+    pane_output(&mut r, id, b"\x1b[?1000h\x1b[?1006h");
+    let from = middle(r.app.layout().panes[0].content);
+    let sent = String::from_utf8(sent_input(&swipe(&mut r, from, (0.0, -200.0)))).unwrap();
+    let reports: Vec<&str> = sent.split_terminator('M').collect();
+    assert!(!reports.is_empty());
+    for report in &reports {
+        assert!(report.starts_with("\x1b[<64;"), "only wheel-up: {sent:?}");
+        assert_eq!(*report, reports[0], "all at the cell the finger started on");
+    }
+    assert_eq!(r.app.panes[&id].scrolled, 0);
+}
+
+#[test]
+fn one_finger_scrolls_the_sidebar_and_never_taps() {
+    let mut r = Rig::new();
+    r.app.update(UiEvent::Resized {
+        width: 1600,
+        height: 260,
+    });
+    r.frame();
+    let from = middle(r.app.layout().sidebar.unwrap());
+    let (selected, tabs) = (r.app.selected.clone(), r.app.tabs.len());
+    swipe(&mut r, from, (0.0, 80.0));
+    assert_eq!(r.app.scroll, 80.0, "the list follows the finger's distance");
+    assert_eq!((&r.app.selected, r.app.tabs.len()), (&selected, tabs));
+}
+
+#[test]
+fn one_finger_scrolls_the_surface_part_it_started_on_and_never_taps() {
+    use crate::surfaces::Overlay;
+    fn help(r: &Rig) -> (usize, f32, usize) {
+        match &r.app.surfaces.overlay {
+            Some(Overlay::Help(h)) => (h.top, h.scroll, h.page),
+            _ => panic!("help is open"),
+        }
+    }
+    let mut r = Rig::sized(1600, 420, 1.0);
+    r.act(UiAction::OpenHelp);
+    r.frame();
+    let g = r.app.surface_geom().expect("help geometry");
+    // A stale pointer elsewhere does not choose the part that scrolls.
+    let (px, py) = middle(g.body);
+    r.app.update(UiEvent::PointerMoved { x: px, y: py });
+    let before = help(&r);
+    swipe(&mut r, middle(g.list), (0.0, 120.0));
+    let after = help(&r);
+    assert!(after.0 > before.0, "the contents list scrolled: {after:?}");
+    assert_eq!((after.1, after.2), (before.1, before.2), "the page did not");
+}
+
+#[test]
+fn a_slow_one_finger_drag_moves_through_the_palette() {
+    let mut r = Rig::new();
+    r.act(UiAction::OpenPalette);
+    r.frame();
+    let map = r.app.hit_map();
+    let row = map
+        .lock()
+        .iter()
+        .find(|(_, region, _)| region.hit == crate::hit::Hit::PaletteItem(0))
+        .map(|(_, _, rect)| rect)
+        .expect("a palette row");
+    swipe(&mut r, middle(row), (0.0, 100.0));
+    let palette = r.app.palette.as_ref().expect("no tap ran an entry");
+    let rows = (100.0 / r.app.cell.1).trunc() as usize;
+    assert!(rows > 0);
+    assert_eq!(palette.selected, rows);
+}
+
+#[test]
+fn a_second_finger_takes_over_a_one_finger_scroll_without_a_jump() {
+    use crate::platform_touch::{TouchEvent, TouchRecognizer};
+    let mut r = Rig::new();
+    r.app.update(UiEvent::Resized {
+        width: 1600,
+        height: 260,
+    });
+    r.frame();
+    let (x, y) = middle(r.app.layout().sidebar.unwrap());
+    let mut touch = TouchRecognizer::default();
+    let start = |id, x, y| TouchEvent::Start { id, x, y, at_ms: 0 };
+    let moved = |id, x, y| TouchEvent::Move { id, x, y, at_ms: 9 };
+    feed_touch(&mut r, &mut touch, start(1, x, y));
+    feed_touch(&mut r, &mut touch, moved(1, x, y + 40.0));
+    assert_eq!(r.app.scroll, 40.0);
+    let zoom = r.app.mono_px;
+    // The second finger lands far away: neither it nor a still pair moves.
+    feed_touch(&mut r, &mut touch, start(2, x + 60.0, y - 30.0));
+    feed_touch(&mut r, &mut touch, moved(2, x + 60.0, y - 30.0));
+    feed_touch(&mut r, &mut touch, moved(1, x, y + 40.0));
+    assert_eq!(r.app.scroll, 40.0, "no jump");
+    // From here on the centroid scrolls: each finger is half of it.
+    feed_touch(&mut r, &mut touch, moved(1, x, y + 42.0));
+    feed_touch(&mut r, &mut touch, moved(2, x + 60.0, y - 28.0));
+    feed_touch(&mut r, &mut touch, moved(1, x, y + 44.0));
+    feed_touch(&mut r, &mut touch, moved(2, x + 60.0, y - 26.0));
+    assert_eq!(r.app.scroll, 44.0);
+    assert_eq!(r.app.mono_px, zoom, "and it is not a pinch");
+}
+
+#[test]
+fn one_finger_drags_splitters_edges_and_the_scrollbar_without_a_hold() {
+    let (mut r, _) = touch_terminal();
+    r.act(UiAction::SplitRight);
+    r.frame();
+    let line = r.app.layout().splitters[0].line;
+    let from = (line.x, middle(line).1);
+    swipe(&mut r, from, (-200.0, 0.0));
+    assert_eq!(r.app.layout().splitters[0].line.x, line.x - 200.0);
+
+    let edge = middle(r.app.layout().sidebar_edge.unwrap());
+    let before = r.app.sidebar_w;
+    swipe(&mut r, edge, (40.0, 0.0));
+    assert!(r.app.sidebar_w > before, "the sidebar edge resizes");
+
+    let (mut r, id) = touch_terminal();
+    r.act(UiAction::ScrollTop);
+    r.frame();
+    let top = r.app.panes[&id].scrolled;
+    let content = r.app.layout().panes[0].content;
+    let cols = r.app.panes[&id].term.size().1;
+    let bar = (
+        content.x + f32::from(cols) * r.app.cell.0 - 3.0,
+        content.y + 2.0,
+    );
+    swipe(&mut r, bar, (0.0, content.h));
+    assert!(top > 0);
+    assert_eq!(r.app.panes[&id].scrolled, 0, "the thumb went to the bottom");
+}
+
+#[test]
+fn a_finger_that_starts_on_the_key_row_never_scrolls() {
+    use crate::platform_touch::{TouchEvent, TouchRecognizer};
+    let (mut r, id) = touch_terminal();
+    assert!(r.app.touch_accessory_visible());
+    let l = r.app.layout();
+    let key = middle(l.bottom_band);
+    let pane = middle(l.panes[0].content);
+    let zoom = r.app.mono_px;
+    // On a key, and on the bare band beside the keys.
+    for from in [key, (l.bottom_band.x + 2.0, key.1)] {
+        let fx = swipe(&mut r, from, (0.0, -300.0));
+        assert!(sent_input(&fx).is_empty(), "nor does it press the key");
+        assert_eq!(r.app.panes[&id].scrolled, 0);
+    }
+    // Nor does it make a pair with a finger on the terminal, either way round.
+    for (first, second) in [(key, pane), (pane, key)] {
+        let mut touch = TouchRecognizer::default();
+        for (id, (x, y)) in [(1, first), (2, second)] {
+            feed_touch(&mut r, &mut touch, TouchEvent::Start { id, x, y, at_ms: 0 });
+        }
+        for step in 1..=10u64 {
+            for (id, (x, y)) in [(1, first), (2, second)] {
+                let y = y - 10.0 * step as f32;
+                let at_ms = step;
+                feed_touch(&mut r, &mut touch, TouchEvent::Move { id, x, y, at_ms });
+            }
+        }
+        assert_eq!(r.app.panes[&id].scrolled, 0);
+        assert_eq!(r.app.mono_px, zoom);
     }
 }
 

@@ -3,8 +3,9 @@
 The mobile targets reuse `thegn-gui`'s winit shell and renderer. Both start in
 demo mode until a native pairing flow is available. `thegn-gui` handles mobile
 touch input with the same recognizer as the browser: taps, long-press context
-menus, one- and two-finger scrollback, long-press then drag to select text or
-move a divider, pinch zoom, and the Esc/Ctrl/Tab/arrow/Paste accessory row.
+menus, one- and two-finger scrollback, long-press then drag to select text,
+dragging a divider or a scrollbar, pinch zoom, and the
+Esc/Ctrl/Tab/arrow/Paste accessory row.
 Gesture thresholds are logical pixels, scaled by the window's scale factor.
 
 On Android, copy and paste use the system `ClipboardManager` through JNI, on the

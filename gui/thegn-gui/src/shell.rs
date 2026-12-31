@@ -819,7 +819,8 @@ impl Shell {
             },
             winit::event::TouchPhase::Cancelled => TouchEvent::Cancel { id: event.id },
         };
-        let Some(gesture) = self.touch.feed(input) else {
+        let Some(gesture) = crate::platform_touch::feed_app(&mut self.touch, &self.app, input)
+        else {
             return;
         };
         self.handle_touch_gesture(gesture, event_loop);

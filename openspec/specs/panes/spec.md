@@ -368,13 +368,17 @@ snapshot through release while PTY output continues to be recorded.
 ### Requirement: Native touch snapshots reduce to stable terminal gestures
 
 The frontend-neutral input boundary SHALL reduce timestamped contact snapshots
-to taps, long presses, two-finger scrollback, and pinches without platform
+to taps, long presses, one- and two-finger scrollback, and pinches without platform
 types or a platform clock. A tap SHALL require release before the long-press
 threshold and movement within the tap slop. A long press SHALL fire once after
 the threshold while the contact remains held. Two-finger vertical movement
 SHALL emit positive deltas toward older output; separation changes SHALL emit
 frame-to-frame pinch scale, with values above one meaning the contacts moved
 apart. A multi-touch gesture SHALL never also produce a tap or long press.
+One contact that leaves the tap slop SHALL scroll what it started on by the
+distance it moves and SHALL NOT also tap, unless it started on a resize edge, a
+splitter, or a scrollbar, which it drags at once. A contact that started on the
+touch accessory row SHALL never scroll or pinch, alone or as one of two.
 
 #### Scenario: A short stationary contact taps once
 
@@ -391,6 +395,30 @@ apart. A multi-touch gesture SHALL never also produce a tap or long press.
 
 - **WHEN** two contacts move vertically together without changing separation
 - **THEN** the reducer emits scrollback deltas, positive toward older output
+
+#### Scenario: One finger scrolls
+
+- **WHEN** one contact leaves the tap slop over a terminal, the sidebar, or an
+  open surface before the long-press threshold
+- **THEN** the part it started on scrolls until it lifts, and no tap follows
+- **AND** a program that asked for mouse events receives wheel events instead
+
+#### Scenario: A second finger joins a one-finger scroll
+
+- **WHEN** a second contact begins during a one-finger scroll
+- **THEN** scrolling continues from the movement of both contacts, and the second
+  contact's position alone causes no scroll
+
+#### Scenario: One finger drags a splitter
+
+- **WHEN** one contact that began on a splitter leaves the tap slop
+- **THEN** the splitter follows it without a long press first
+
+#### Scenario: A contact on the key row does not scroll
+
+- **WHEN** a contact that began on the touch accessory row moves, alone or with a
+  second contact elsewhere
+- **THEN** nothing scrolls or pinches and no key is sent
 
 #### Scenario: Two fingers pinch
 

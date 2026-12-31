@@ -2174,14 +2174,19 @@ impl App {
     }
 
     /// The wheel over an open overlay. `true` when one is open (it takes the wheel).
-    pub(super) fn surface_wheel(&mut self, dy: f32, pixels: bool, fx: &mut Vec<Effect>) -> bool {
+    pub(super) fn surface_wheel(
+        &mut self,
+        (x, y): (f32, f32),
+        dy: f32,
+        pixels: bool,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
         let (Some(g), scale) = (self.surface_geom(), self.scale) else {
             return false;
         };
         if matches!(self.surfaces.overlay, Some(Overlay::SetupWizard(_))) {
             return true;
         }
-        let (x, y) = self.pointer;
         let over = |r: thegn_gfx::Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         let row_h = match self.surfaces.overlay.as_ref().map(Overlay::kind) {
             Some(Kind::Help | Kind::Keymap) => geom::LIST_ROW_H,

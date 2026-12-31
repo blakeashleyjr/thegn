@@ -137,7 +137,8 @@ pub enum UiEvent {
         /// Pressed or released.
         pressed: bool,
     },
-    /// A held touch at physical `(x, y)` began to drag. It presses the primary
+    /// A touch at physical `(x, y)` that was held, or that is on a resize edge,
+    /// a splitter or a scrollbar, began to drag. It presses the primary
     /// button there only over something a drag acts on: a pane or a divider.
     TouchDragStart {
         /// X.
@@ -4204,6 +4205,32 @@ impl App {
         }
     }
 
+    /// What a finger that goes down at `(x, y)` is on (see
+    /// [`crate::platform_touch::ContactRole`]).
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test))]
+    pub(crate) fn touch_role(&self, x: f32, y: f32) -> crate::platform_touch::ContactRole {
+        use crate::platform_touch::ContactRole;
+        if self.pair.is_some() || self.overlay_open() {
+            return ContactRole::Scroll;
+        }
+        let (h, l) = self.hit(x, y);
+        // The whole band, so that a finger between two keys is on the row too.
+        if self.touch_accessory_visible() && scroll::within(l.bottom_band, x, y) {
+            return ContactRole::Press;
+        }
+        match h {
+            Hit::Splitter(_) | Hit::SidebarEdge | Hit::PanelEdge => ContactRole::Drag,
+            Hit::Pane(id)
+                if self
+                    .bar_of(id, false)
+                    .is_some_and(|bar| scroll::within(bar.track, x, y)) =>
+            {
+                ContactRole::Drag
+            }
+            _ => ContactRole::Scroll,
+        }
+    }
+
     /// The long press may have opened a menu under the finger, and a button
     /// must not fire because a hold slid off it: only drag targets are pressed.
     fn on_touch_drag_start(&mut self, x: f32, y: f32, fx: &mut Vec<Effect>) {
@@ -4246,10 +4273,10 @@ impl App {
         if self.overlay_wheel(dy) {
             return;
         }
-        if self.surface_wheel(dy, pixels, fx) {
+        let (x, y) = location.unwrap_or(self.pointer);
+        if self.surface_wheel((x, y), dy, pixels, fx) {
             return;
         }
-        let (x, y) = location.unwrap_or(self.pointer);
         let (h, _) = self.hit(x, y);
         let lines = if pixels {
             dy / self.cell.1.max(1.0)
@@ -4276,6 +4303,15 @@ impl App {
                     self.scroll_target = (self.scroll_target - dy * step).clamp(0.0, max);
                     self.damage.sidebar = true;
                     self.urgent = true;
+                }
+            }
+            Hit::PaletteItem(_) | Hit::PaletteBox if pixels => {
+                // Less than a row waits for the next event, as in the surfaces.
+                let total = self.surfaces.wheel_rem + lines;
+                let whole = total.trunc();
+                self.surfaces.wheel_rem = total - whole;
+                if whole != 0.0 {
+                    self.palette_move(-(whole as isize));
                 }
             }
             Hit::PaletteItem(_) | Hit::PaletteBox => {

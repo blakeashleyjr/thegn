@@ -82,7 +82,7 @@ pub fn grid_rect(content: Rect, cell: (f32, f32), rows: u16, cols: u16) -> Rect 
     )
 }
 
-fn within(r: Rect, x: f32, y: f32) -> bool {
+pub(super) fn within(r: Rect, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 

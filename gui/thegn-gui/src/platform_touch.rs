@@ -16,7 +16,8 @@ pub enum Gesture {
     /// at their current centroid; one finger anchors it where it went down, so
     /// the surface under the start keeps scrolling when the finger leaves it.
     Scroll { x: f32, y: f32, dx: f32, dy: f32 },
-    /// A held contact started to move: a primary-button drag from `from`,
+    /// A held contact, or one on a [`ContactRole::Drag`] target, started to
+    /// move: a primary-button drag from `from`,
     /// now at `(x, y)`.
     DragStart { from: (f32, f32), x: f32, y: f32 },
     /// The drag moved.
@@ -28,8 +29,23 @@ pub enum Gesture {
     Pinch { delta: f32 },
 }
 
+/// What a contact went down on, which decides what moving it does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ContactRole {
+    /// Anything that scrolls, or that nothing moves: one finger scrolls it.
+    #[default]
+    Scroll,
+    /// A resize edge, a splitter or a scrollbar: moving drags it at once,
+    /// without a long press first.
+    Drag,
+    /// A key of the accessory row: it can be tapped or held, but moving it
+    /// does nothing, and no pair it is part of scrolls or pinches.
+    Press,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Contact {
+    role: ContactRole,
     start: (f32, f32),
     current: (f32, f32),
     /// Where the last one-finger scroll was reported.
@@ -49,6 +65,21 @@ pub enum TouchEvent {
     End { id: u64, x: f32, y: f32, at_ms: u64 },
     /// A contact was cancelled by the platform.
     Cancel { id: u64 },
+}
+
+/// Feed one platform event, giving a new contact the role of what is under it
+/// in `app`. Only touch shells (and tests) call it.
+#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android", test))]
+pub(crate) fn feed_app(
+    touch: &mut TouchRecognizer,
+    app: &crate::app::App,
+    event: TouchEvent,
+) -> Option<Gesture> {
+    let gesture = touch.feed(event);
+    if let TouchEvent::Start { id, x, y, .. } = event {
+        touch.set_role(id, app.touch_role(x, y));
+    }
+    gesture
 }
 
 /// Translate a recognized gesture through the frontend-neutral app input
@@ -163,6 +194,14 @@ impl TouchRecognizer {
         end
     }
 
+    /// Say what the contact `id` went down on. Until then it is
+    /// [`ContactRole::Scroll`].
+    pub fn set_role(&mut self, id: u64, role: ContactRole) {
+        if let Some(c) = self.contacts.get_mut(&id) {
+            c.role = role;
+        }
+    }
+
     /// Consume one platform event and return any completed gesture.
     pub fn feed(&mut self, event: TouchEvent) -> Option<Gesture> {
         match event {
@@ -175,6 +214,7 @@ impl TouchRecognizer {
                 self.contacts.insert(
                     id,
                     Contact {
+                        role: ContactRole::default(),
                         start: (x, y),
                         current: (x, y),
                         scrolled_to: (x, y),
@@ -261,14 +301,17 @@ impl TouchRecognizer {
     }
 
     /// The only contact moved: past the slop it scrolls, or drags when it was
-    /// held long enough first.
+    /// held long enough first or is on something that only drags.
     fn single_contact_move(&mut self, id: u64, move_min: f32) -> Option<Gesture> {
         let c = self.contacts.get_mut(&id)?;
         if !c.moved_beyond_slop {
             return None;
         }
         let (x, y) = c.current;
-        if self.long_press_sent {
+        if c.role == ContactRole::Press {
+            return None;
+        }
+        if self.long_press_sent || c.role == ContactRole::Drag {
             return Some(if std::mem::replace(&mut self.dragging, true) {
                 Gesture::DragMove { x, y }
             } else {
@@ -333,8 +376,11 @@ impl TouchRecognizer {
         )
     }
 
+    /// The two contacts of a two-finger gesture. A finger on the key row does
+    /// not make one.
     fn pair(&self) -> Option<((f32, f32), (f32, f32))> {
-        if self.contacts.len() != 2 {
+        if self.contacts.len() != 2 || self.contacts.values().any(|c| c.role == ContactRole::Press)
+        {
             return None;
         }
         let mut it = self.contacts.values();
