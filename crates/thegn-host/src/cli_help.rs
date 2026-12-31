@@ -568,7 +568,10 @@ mod doc_drift {
             for example in api_call_examples(&text) {
                 let words = shell_words(&example);
                 with_params += usize::from(words.iter().any(|word| word == "--params"));
-                if let Err(error) = crate::Cli::command().try_get_matches_from(&words) {
+                // `--help` comes back as an error that prints to stdout.
+                if let Err(error) = crate::Cli::command().try_get_matches_from(&words)
+                    && error.use_stderr()
+                {
                     refused.push(format!("{}: `{example}`\n{error}", file.display()));
                 }
             }
