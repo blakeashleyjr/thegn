@@ -33,6 +33,37 @@ pub(crate) const COVERAGE_SCHEMA_VERSION: u32 = 2;
 /// The committed wire schema — embedded so `schema` needs no checkout.
 const CONTROL_SCHEMA: &str = include_str!("../../../../docs/api/control-v1.json");
 
+/// Long help for `api call`. It states what the command does today: failures
+/// are text on stderr, and no idempotency key is sent.
+const CALL_LONG_HELP: &str = r#"Examples:
+  Read: show a worktree's git status
+    thegn api call git.status --params '{"worktree":"/path/to/worktree"}'
+
+  Write: push a notification to the tray
+    thegn api call notify.push --params '{"title":"Build finished"}'
+
+Parameters:
+  `thegn api list` prints every capability id. `thegn api schema` prints the
+  parameters: find the id under `routes`, then look up its `req` type under
+  `types` and `definitions`. Neither command needs a daemon.
+
+Exit codes:
+  0  The call succeeded and its JSON result is on stdout.
+  1  The call failed: bad parameters, no daemon, or a refused request.
+  2  The command line is invalid, for example JSON passed without --params.
+
+Failures:
+  A failed call prints a message on stderr and nothing on stdout, with or
+  without --json. The daemon's HTTP failure body is JSON with `error`, `code`
+  and `retryable`; this command does not print it.
+
+Retries:
+  This command sends no idempotency key, so running it again is a new request.
+  If a write timed out or lost its connection, it may have been applied: read
+  the current state before you run it again. An HTTP client can send an
+  `Idempotency-Key` header on writes that support it. Reuse a key only to retry
+  the identical request; use a new key for any other request."#;
+
 #[derive(Subcommand, Clone)]
 pub enum Action {
     /// List the capability catalog (id, scope, surfaces, summary).
@@ -50,10 +81,12 @@ pub enum Action {
     /// Print the control wire schema (docs/api/control-v1.json).
     Schema,
     /// Call a capability by catalog id over the control socket.
+    #[command(after_long_help = CALL_LONG_HELP)]
     Call {
         /// The capability id, e.g. `worktrees.list`, `notify.push`.
         cap: String,
-        /// JSON object of parameters (path placeholders + body/query).
+        /// JSON object of parameters (path placeholders + body/query); see
+        /// `thegn api schema`.
         #[arg(long)]
         params: Option<String>,
         /// Include the daemon instance alongside the result.

@@ -470,6 +470,156 @@ mod doc_drift {
         );
     }
 
+    /// Split a command as a shell would, for the quoting the docs use: words
+    /// separated by whitespace, with single- or double-quoted parts.
+    fn shell_words(command: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        let mut word: Option<String> = None;
+        let mut quote = None;
+        for ch in command.chars() {
+            match quote {
+                Some(open) if ch == open => quote = None,
+                Some(_) => word.get_or_insert_default().push(ch),
+                None if matches!(ch, '\'' | '"') => {
+                    quote = Some(ch);
+                    word.get_or_insert_default();
+                }
+                None if ch.is_whitespace() => words.extend(word.take()),
+                None => word.get_or_insert_default().push(ch),
+            }
+        }
+        assert!(quote.is_none(), "unclosed quote in `{command}`");
+        words.extend(word);
+        words
+    }
+
+    /// Every full `thegn … api call <id> …` command in `text`: inline code
+    /// spans (which may wrap) and lines of fenced blocks. Bare mentions and the
+    /// `<cap>` grammar form are not examples.
+    fn api_call_examples(text: &str) -> Vec<String> {
+        let mut commands = Vec::new();
+        let mut inline = String::new();
+        let mut fenced = false;
+        let joined = text.replace("\\\n", " ");
+        for line in joined.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+            } else if fenced {
+                commands.push(line.trim().trim_start_matches("$ ").to_string());
+            } else {
+                inline.push_str(line);
+                inline.push('\n');
+            }
+        }
+        // A span never crosses a blank line, so an unbalanced backtick can only
+        // affect its own paragraph.
+        for paragraph in inline.split("\n\n") {
+            commands.extend(paragraph.split('`').skip(1).step_by(2).map(str::to_string));
+        }
+        commands.retain(|command| {
+            command.starts_with("thegn ")
+                && command
+                    .split_whitespace()
+                    .skip_while(|word| *word != "api")
+                    .nth(2)
+                    .is_some_and(|cap| cap != "<cap>")
+                && command.contains("api call")
+        });
+        commands
+    }
+
+    fn markdown_files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read a docs directory") {
+            let path = entry.expect("read a docs entry").path();
+            if path.is_dir() {
+                markdown_files(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                found.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn api_call_examples_are_found_inline_wrapped_and_fenced() {
+        let text = "Run `thegn api call a.b --params\n'{\"k\": \"v w\"}'` or `thegn api call`,\n\
+                    or `thegn api call <cap> [--json]`.\n\n```sh\n$ thegn api call c.d \\\n  --json\n```\n";
+        let words: Vec<_> = api_call_examples(text)
+            .iter()
+            .map(|command| shell_words(command))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                vec!["thegn", "api", "call", "c.d", "--json"],
+                vec!["thegn", "api", "call", "a.b", "--params", r#"{"k": "v w"}"#],
+            ]
+        );
+    }
+
+    #[test]
+    fn every_documented_api_call_example_parses() {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
+        let mut files = Vec::new();
+        markdown_files(&docs, &mut files);
+        let mut with_params = 0;
+        let mut refused = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("read a docs page");
+            for example in api_call_examples(&text) {
+                let words = shell_words(&example);
+                with_params += usize::from(words.iter().any(|word| word == "--params"));
+                if let Err(error) = crate::Cli::command().try_get_matches_from(&words) {
+                    refused.push(format!("{}: `{example}`\n{error}", file.display()));
+                }
+            }
+        }
+        assert!(refused.is_empty(), "{}", refused.join("\n"));
+        // issues.list, approvals.resolve, merge.drain and automations.put.
+        assert!(with_params >= 4, "the scan found only {with_params}");
+    }
+
+    #[test]
+    fn api_call_help_has_working_examples_and_exit_codes() {
+        let mut cmd = crate::Cli::command();
+        cmd.build();
+        let help = cmd
+            .find_subcommand_mut("api")
+            .and_then(|api| api.find_subcommand_mut("call"))
+            .expect("`api call` exists")
+            .render_long_help()
+            .to_string();
+        for text in [
+            "Exit codes:\n  0 ",
+            "\n  1 ",
+            "\n  2 ",
+            "`thegn api schema`",
+            "`error`, `code`",
+            "Reuse a key only to retry",
+        ] {
+            assert!(help.contains(text), "help is missing {text:?}\n{help}");
+        }
+
+        let mut methods = Vec::new();
+        for line in help.lines().map(str::trim) {
+            if !line.starts_with("thegn api call ") {
+                continue;
+            }
+            let words = shell_words(line);
+            let matches = crate::Cli::command()
+                .try_get_matches_from(&words)
+                .unwrap_or_else(|error| panic!("`{line}`: {error}"));
+            let (_, api) = matches.subcommand().expect("api");
+            let (_, call) = api.subcommand().expect("call");
+            let params = call.get_one::<String>("params").expect("--params");
+            let params = serde_json::from_str(params).expect("example params are JSON");
+            let cap = call.get_one::<String>("cap").expect("a capability id");
+            let (method, _, _) = thegn_svc::control::routes::build_call(cap, params)
+                .unwrap_or_else(|error| panic!("`{line}`: {error}"));
+            methods.push(method);
+        }
+        assert_eq!(methods, ["GET", "POST"], "one read and one write example");
+    }
+
     #[test]
     fn hidden_legacy_verbs_are_not_required_in_cli_md() {
         let mut cmd = crate::Cli::command();

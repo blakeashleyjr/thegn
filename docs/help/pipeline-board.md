@@ -165,8 +165,9 @@ recorded approvals and the requests still pending. A request stops being
 pending once a live approval covers that commit; an approval of an older
 commit (superseded), an expired one or a revoked one leaves it pending.
 
-Only a person answers: `thegn api call approvals.resolve '{"issue_id",
-"stage", "commit_sha", "decision": "approve"|"reject", "approver"}'` needs
+Only a person answers: `thegn api call approvals.resolve --params
+'{"issue_id":"<issue>","stage":"<stage>","commit_sha":"<sha>","decision":"approve","approver":"<name>"}'`
+(`decision` is `approve` or `reject`) needs
 admin scope and is not an MCP tool, so an agent cannot approve its own
 request. Approving records the same commit-bound approval as
 `thegn supervise approve`; rejecting revokes the stage's approvals. Both clear

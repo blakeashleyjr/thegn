@@ -48,7 +48,7 @@ one repository, the repo, branch and workspace are left empty.
 
 The Lead can author its own automation rules through the `automations.put`,
 `automations.rm`, `automations.enable` and `automations.runs` verbs (also
-`thegn api call automations.put '{"rule":{…}}'`). The rule body is the same
+`thegn api call automations.put --params '{"rule":{…}}'`). The rule body is the same
 shape as an `[[automations.rules]]` table and goes through the same validator.
 Action parameters may also be nested as `then.params`. Unknown fields are
 refused rather than ignored.

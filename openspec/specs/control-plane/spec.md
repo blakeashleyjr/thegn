@@ -860,6 +860,13 @@ all merge queue rows unchanged.
 - **WHEN** a verb gains a route in the `ROUTES` table
 - **THEN** `thegn api call <its id>` performs it without any `thegn api` code change
 
+#### Scenario: Call help is enough to make a call
+
+- **WHEN** a caller runs `thegn api call --help`
+- **THEN** it shows a read and a write example that use `--params`, points to
+  `thegn api schema` for parameters, and states the exit codes, how failures
+  are reported and when an idempotency key may be reused
+
 Generic JSON parameters SHALL fill path placeholders from strings, numbers, or
 booleans; null, array, and object path values SHALL be rejected. Remaining
 parameters SHALL be percent-encoded query values on `GET` and `DELETE` calls,

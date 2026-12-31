@@ -694,7 +694,7 @@ changes elsewhere.
 
 ### `merge.drain` over the control API
 
-`thegn api call merge.drain '{"worktree":"<path>"}'` (also an MCP tool, gated
+`thegn api call merge.drain --params '{"worktree":"<path>"}'` (also an MCP tool, gated
 like `merge.add`) starts `thegn merge drain --json` for that worktree's repo in
 the background and answers at once with `{started, repo, pid}`. The worktree
 must be registered with thegn and local to the host that owns the queue. The

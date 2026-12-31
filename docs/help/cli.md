@@ -188,6 +188,12 @@ default, the command prints the capability value unchanged. Add `--json` to
 wrap it in `result` and identify the daemon in `instance`, with its release
 `channel` and opaque `state_scope` when reported. Local calls refuse a daemon
 whose reported channel differs from this CLI.
+`api schema` describes each capability's parameters, and `thegn api call --help`
+has a read and a write example. `api call` exits 0 on success, 1 when the call
+fails and 2 when the command line is invalid, such as JSON passed without
+`--params`. A failure prints a message on stderr and nothing on stdout, even
+with `--json`. The command sends no idempotency key: after a write that timed
+out, read the current state before running it again.
 For `issues.comment` and `issues.update`, include `account` and, when needed,
 `repo` in `--params` to select the configured tracker account and repo overlay;
 the client sends both in the route's query string on the POST request.
