@@ -3459,14 +3459,14 @@ pub(super) struct RequestPeer<'a> {
 /// an in-memory byte stream. The address is checked against the relay policy
 /// on every call, before the session binds or dials anything.
 #[cfg(feature = "iroh")]
-async fn iroh_control_stream(
+pub(super) async fn iroh_control_stream(
     session: std::sync::Arc<IrohSession>,
     addr: &iroh::EndpointAddr,
     policy: &RelayPolicy,
     class: StreamClass,
 ) -> Result<tokio::io::DuplexStream> {
     let relay_mode = checked_relay_mode(addr, policy)?;
-    let (mut send, mut recv) = session.open(addr, policy, relay_mode, class).await?;
+    let (mut send, mut recv, open) = session.open(addr, policy, relay_mode, class).await?;
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
@@ -3474,19 +3474,14 @@ async fn iroh_control_stream(
         {
             let upstream = tokio::io::copy(&mut client_read, &mut send);
             let downstream = tokio::io::copy(&mut recv, &mut client_write);
-            tokio::pin!(upstream, downstream);
-            let mut wake_check = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = wake_check.tick() => session.check_wake().await,
-                    _ = &mut upstream => break,
-                    _ = &mut downstream => break,
-                }
+            tokio::select! {
+                _ = upstream => {}
+                _ = downstream => {}
             }
         }
         // End only this stream: the connection stays open for the next one.
         drop(send.finish());
-        drop(session);
+        drop(open);
     });
     Ok(client_io)
 }

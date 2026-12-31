@@ -6374,11 +6374,11 @@ async fn iroh_client_makes_one_handshake_for_a_hundred_requests() {
 }
 
 /// THE-3720: a client that outlives the daemon dials again on its next
-/// request, and a resume from suspend re-dials without waiting for QUIC to
-/// time the old connection out.
+/// request. THE-5401: a clock jump alone does not cost the connection, because
+/// the real daemon answers the probe.
 #[cfg(feature = "iroh")]
 #[tokio::test]
-async fn iroh_client_redials_after_a_server_restart_and_after_a_wake() {
+async fn iroh_client_redials_after_a_server_restart_but_not_after_a_clock_step() {
     use super::client::{ControlAddr, ControlClient};
     use std::time::Duration;
 
@@ -6435,13 +6435,13 @@ async fn iroh_client_redials_after_a_server_restart_and_after_a_wake() {
     client.health().await.unwrap();
     assert_eq!(client.iroh_session_stats().await.unwrap().handshakes, 2);
 
-    // The wall clock ran a minute ahead of the monotonic clock: a suspend.
+    // The wall clock ran a minute ahead of the monotonic clock.
     client.simulate_iroh_suspend(Duration::from_secs(60));
     client.health().await.unwrap();
     assert_eq!(
         client.iroh_session_stats().await.unwrap().handshakes,
-        3,
-        "a wake must re-dial at once"
+        2,
+        "a daemon that still answers must keep its connection"
     );
     server.abort();
 }

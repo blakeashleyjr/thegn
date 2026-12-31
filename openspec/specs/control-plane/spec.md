@@ -2447,11 +2447,17 @@ time limit, shorter than the default connect timeout. When a dial fails,
 expires, or is cancelled by its caller, the client SHALL discard its endpoint,
 and the next request SHALL bind a new one with the same endpoint identity. The client SHALL treat a
 wall-clock advance that exceeds the monotonic-clock advance by more than five
-seconds between uses as a resume from suspend. The client SHALL detect that
-clock jump while the session is live, invalidate the old connection before any
-concurrent open can reuse it, and dial again with the same endpoint identity.
-Existing streams may fail with the closed connection; callers decide whether
-to resubscribe or replay.
+seconds between uses as a possible resume from suspend. It SHALL look for that
+clock jump before each new request and, while the session has open streams, on
+one timer per session, however many streams are open; the timer SHALL stop when
+the last stream ends. After a jump the client SHALL probe the connection for at
+most two seconds before any concurrent open can reuse it. It SHALL keep the
+connection and its streams when the daemon answers, and when the probe cannot
+get a stream because the daemon's stream limit is in use. Otherwise it SHALL
+close the connection, and the next request SHALL dial again with the same
+endpoint identity. A caller that gives up during the probe SHALL leave the jump
+for the next check. Existing streams fail with the closed connection; callers
+decide whether to resubscribe or replay.
 
 The client SHALL check the address against the relay policy on every request,
 before it binds or dials: an address with a relay under a direct-only policy,
@@ -2502,8 +2508,23 @@ only.
 #### Scenario: The client machine resumes from suspend
 
 - **WHEN** the wall clock has advanced a minute further than the monotonic
-  clock since the client's last request
-- **THEN** the next request dials a new connection before it is sent
+  clock since the client's last use of the session, and the daemon does not
+  answer the probe
+- **THEN** the client closes the old connection and its streams, and the next
+  request dials a new connection before it is sent
+
+#### Scenario: The wall clock is stepped forward
+
+- **WHEN** the wall clock jumps a minute ahead while the daemon is still
+  reachable on the open connection
+- **THEN** the daemon answers the probe, the open streams continue, and later
+  requests make no new handshake
+
+#### Scenario: Many streams are open and idle
+
+- **WHEN** ten streams are open on one session
+- **THEN** the session checks for a resume as often as with one stream, and
+  stops checking when the last stream ends
 
 #### Scenario: The client process restarts
 
