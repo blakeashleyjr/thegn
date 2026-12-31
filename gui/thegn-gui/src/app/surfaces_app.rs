@@ -1732,6 +1732,10 @@ impl App {
                     self.touch_control = false;
                     self.input_chrome();
                     self.dispatch(crate::actions::UiAction::Paste, fx);
+                } else if key == crate::surfaces::TouchKey::More {
+                    self.touch_control = false;
+                    self.input_chrome();
+                    self.dispatch(crate::actions::UiAction::OpenPalette, fx);
                 } else {
                     let key = match key {
                         crate::surfaces::TouchKey::Escape => Some(Key::Escape),
@@ -1740,9 +1744,9 @@ impl App {
                         crate::surfaces::TouchKey::Down => Some(Key::Down),
                         crate::surfaces::TouchKey::Up => Some(Key::Up),
                         crate::surfaces::TouchKey::Right => Some(Key::Right),
-                        crate::surfaces::TouchKey::Control | crate::surfaces::TouchKey::Paste => {
-                            None
-                        }
+                        crate::surfaces::TouchKey::Control
+                        | crate::surfaces::TouchKey::Paste
+                        | crate::surfaces::TouchKey::More => None,
                     };
                     let bytes = key.and_then(|key| {
                         let mods = if self.touch_control {

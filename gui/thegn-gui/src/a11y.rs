@@ -765,6 +765,7 @@ fn touch_key_name(key: crate::surfaces::TouchKey) -> &'static str {
         TouchKey::Up => "Send Up arrow to terminal",
         TouchKey::Right => "Send Right arrow to terminal",
         TouchKey::Paste => "Paste clipboard into terminal",
+        TouchKey::More => "Open command palette",
     }
 }
 

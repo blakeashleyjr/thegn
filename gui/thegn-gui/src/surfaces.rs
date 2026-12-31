@@ -120,6 +120,8 @@ pub enum TouchKey {
     Right,
     /// Paste the system clipboard.
     Paste,
+    /// Open the command palette (shown while the masthead is hidden).
+    More,
 }
 
 impl SurfaceHit {

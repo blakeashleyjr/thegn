@@ -2253,3 +2253,113 @@ fn the_masthead_keeps_its_controls_at_955_wide_with_a_banner() {
         "the controls do not overlap"
     );
 }
+
+/// A phone-sized touch window with one interactive pane and the side zones
+/// closed, 17 px terminal rows.
+fn phone(width: u32, height: u32) -> App {
+    let mut a = app();
+    a.update(UiEvent::CellSize { w: 8.0, h: 17.0 });
+    a.sidebar_visible = false;
+    a.panel_visible = false;
+    a.update(UiEvent::TouchDevice(true));
+    a.update(UiEvent::Action(UiAction::NewSession));
+    a.update(UiEvent::Resized { width, height });
+    assert!(a.touch_accessory_visible());
+    a
+}
+
+fn pane_rows(a: &App) -> u16 {
+    a.fit(a.layout().panes[0].content).0
+}
+
+#[test]
+fn a_short_touch_window_hides_chrome_and_more_opens_the_palette() {
+    use crate::surfaces::{SurfaceHit, TouchKey};
+    let mut a = phone(800, 160);
+    let l = a.layout();
+    assert_eq!((l.masthead.h, l.tabbar.h, l.status.h), (0.0, 0.0, 0.0));
+    assert!(pane_rows(&a) >= 4, "{} rows", pane_rows(&a));
+
+    // The More key is on screen, and a tap on it opens the palette.
+    let more = Hit::Surface(SurfaceHit::TouchKey(TouchKey::More));
+    let map = crate::view::View::dry_hit_map(&a);
+    let rect = map
+        .iter()
+        .find(|(_, region, _)| region.hit == more)
+        .map(|(_, _, rect)| rect)
+        .expect("a More key");
+    a.update(UiEvent::PointerMoved {
+        x: rect.x + rect.w / 2.0,
+        y: rect.y + rect.h / 2.0,
+    });
+    a.update(UiEvent::Button {
+        button: PointerButton::Left,
+        pressed: true,
+    });
+    assert!(a.palette.is_some());
+    assert_eq!(a.layout().masthead.h, 0.0, "the palette moves no chrome");
+    assert!(!a.palette_geom().expect("a palette").items.is_empty());
+    a.update(named(Key::Escape));
+
+    // Space brings the chrome back, and the masthead's own button with it.
+    a.update(UiEvent::Resized {
+        width: 800,
+        height: 800,
+    });
+    let l = a.layout();
+    assert!(l.masthead.h > 0.0 && l.tabbar.h > 0.0 && l.status.h > 0.0);
+    assert!(l.panes[0].header.h > 0.0);
+    let map = crate::view::View::dry_hit_map(&a);
+    assert!(!map.iter().any(|(_, region, _)| region.hit == more));
+}
+
+#[test]
+fn the_hidden_chrome_remembers_which_side_of_the_gap_it_came_from() {
+    let at = |a: &mut App, height| {
+        a.update(UiEvent::Resized { width: 800, height });
+        a.layout().status.h > 0.0
+    };
+    let mut a = phone(800, 800);
+    assert!(at(&mut a, 395), "shrinking: twelve rows still fit");
+    assert!(!at(&mut a, 380));
+    assert!(!at(&mut a, 395), "growing: thirteen rows do not");
+    assert!(at(&mut a, 410));
+}
+
+#[test]
+fn only_a_touch_window_showing_one_zone_hides_chrome() {
+    let whole = |a: &App| {
+        let l = a.layout();
+        l.masthead.h > 0.0 && l.tabbar.h > 0.0 && l.status.h > 0.0 && l.panes[0].header.h > 0.0
+    };
+    let mut a = phone(800, 240);
+    assert!(!whole(&a));
+    a.update(UiEvent::TouchDevice(false));
+    assert!(whole(&a), "not a touch device");
+
+    let mut a = phone(800, 240);
+    a.sidebar_visible = true;
+    a.update(UiEvent::Notice("n".into()));
+    assert!(a.layout().sidebar.is_some());
+    assert!(whole(&a), "the sidebar is beside the panes");
+}
+
+#[test]
+fn a_short_window_keeps_the_header_of_split_panes_and_the_controls_of_an_observer() {
+    let mut a = phone(800, 160);
+    a.update(UiEvent::Action(UiAction::SplitRight));
+    let l = a.layout();
+    assert_eq!(l.panes.len(), 2);
+    assert!(l.panes.iter().all(|p| p.header.h > 0.0));
+    assert_eq!(l.masthead.h, 0.0);
+
+    // No key row for an observer: the masthead still opens the palette.
+    let mut a = phone(800, 160);
+    let id = a.input_target_id().expect("a focused pane");
+    a.panes.get_mut(&id).expect("the pane").interactive = false;
+    a.update(UiEvent::Notice("n".into()));
+    assert!(!a.touch_accessory_visible());
+    let l = a.layout();
+    assert!(l.masthead.h > 0.0 && l.panes[0].header.h > 0.0);
+    assert_eq!((l.tabbar.h, l.status.h), (0.0, 0.0));
+}

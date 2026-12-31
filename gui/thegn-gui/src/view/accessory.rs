@@ -4,6 +4,7 @@ use thegn_gfx::{ListId, Rect};
 
 use super::{ids, ix_hash};
 use crate::hit::Hit;
+use crate::layout::Layout;
 use crate::surfaces::{SurfaceHit, TouchKey};
 use crate::ui::hash::InputHasher;
 use crate::ui::painter::Painter;
@@ -24,6 +25,15 @@ const KEYS: [(TouchKey, &str); 8] = [
     (TouchKey::Right, "→"),
     (TouchKey::Paste, "Paste"),
 ];
+
+/// The way to the palette while the masthead and its palette button are hidden.
+const MORE: (TouchKey, &str) = (TouchKey::More, "More");
+
+/// The keys shown under `layout`.
+fn keys(layout: &Layout) -> impl Iterator<Item = (TouchKey, &'static str)> {
+    let more = (layout.masthead.h <= 0.0).then_some(MORE);
+    KEYS.into_iter().chain(more)
+}
 
 fn owns(hit: Hit) -> bool {
     matches!(hit, Hit::Surface(SurfaceHit::TouchKey(_)))
@@ -48,6 +58,7 @@ impl Zone for TouchAccessory {
     fn inputs(&mut self, cx: &BuildCx<'_>, h: &mut InputHasher) {
         h.rect(cx.layout.window)
             .rect(cx.layout.bottom_band)
+            .put(&(cx.layout.masthead.h <= 0.0))
             .put(&cx.app.touch_accessory_visible())
             .put(&cx.app.touch_control);
         ix_hash(h, cx, owns);
@@ -58,17 +69,18 @@ impl Zone for TouchAccessory {
             return;
         }
         let gap = p.sp(space::XS);
-        let mut widths: Vec<f32> = KEYS
-            .iter()
+        let mut widths: Vec<f32> = keys(cx.layout)
             .map(|(key, _)| {
-                p.px(if matches!(key, TouchKey::Control | TouchKey::Paste) {
-                    size::TOUCH_MOD_W
-                } else {
-                    size::TOUCH_KEY_W
-                })
+                p.px(
+                    if matches!(key, TouchKey::Control | TouchKey::Paste | TouchKey::More) {
+                        size::TOUCH_MOD_W
+                    } else {
+                        size::TOUCH_KEY_W
+                    },
+                )
             })
             .collect();
-        let gaps = gap * (KEYS.len().saturating_sub(1) as f32);
+        let gaps = gap * (widths.len().saturating_sub(1) as f32);
         // The row sits in the band the layout kept free above the status bar.
         // In a band too narrow for the keys at their natural width (a very
         // small window) the keys shrink together rather than run off the edge.
@@ -95,16 +107,16 @@ impl Zone for TouchAccessory {
         let bg = p.roles().overlay;
         p.rounded(row, bg, radius::MD);
         let mut x = x0;
-        for (index, ((key, label), width)) in KEYS.iter().zip(widths).enumerate() {
+        for (index, ((key, label), width)) in keys(cx.layout).zip(widths).enumerate() {
             let rect = Rect::new(x, y, width, row_h);
-            let shown = if *key == TouchKey::Control && cx.app.touch_control {
+            let shown = if key == TouchKey::Control && cx.app.touch_control {
                 "Ctrl*"
             } else {
                 label
             };
             let id = p.id(&("touch-key", index));
             p.button(
-                Control::new(id, rect, Hit::Surface(SurfaceHit::TouchKey(*key))),
+                Control::new(id, rect, Hit::Surface(SurfaceHit::TouchKey(key))),
                 shown,
                 ButtonKind::Outline,
             );

@@ -420,6 +420,29 @@ On platforms that report no insets the layout SHALL use the whole window.
 - **WHEN** a text field of the dialog has focus
 - **THEN** that field is whole and clickable above the keyboard
 
+### Requirement: A short touch window gives its height to the terminal
+
+On a touch device showing only the center zone, when fewer than 12 terminal rows
+would fit, the graphical client SHALL hide chrome in this order until they do:
+the status bar, the pane header (only when one pane is on screen), the tab bar,
+the masthead. The touch key row SHALL stay. Hidden chrome SHALL return when space
+returns, at a larger height than the one it was hidden at, and growing the window
+SHALL NOT hide more chrome. While the masthead is hidden the touch key row SHALL
+offer a key that opens the command palette. A pane without the key row SHALL
+keep the masthead and its pane header. Other devices, and windows showing
+a side zone beside the panes, SHALL keep all chrome.
+
+#### Scenario: A phone in landscape with the keyboard open
+
+- **WHEN** an 800x160 logical px touch window shows one interactive pane
+- **THEN** at least 4 terminal rows and the touch key row are visible
+- **AND** the key row's More key opens the command palette
+
+#### Scenario: Space returns
+
+- **WHEN** the window grows until 13 rows fit beside all the chrome
+- **THEN** the status bar, pane header, tab bar and masthead are shown again
+
 ### Requirement: The GUI selects and persists a local monospace family
 
 The GUI SHALL offer locally discovered monospace families through the

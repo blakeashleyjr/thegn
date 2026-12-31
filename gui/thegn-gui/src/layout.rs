@@ -145,6 +145,177 @@ pub struct LayoutInput {
     pub bottom_band: f32,
     /// Window edges covered by the platform: every zone stays clear of them.
     pub insets: Insets,
+    /// Chrome left out to free terminal rows (see [`shed_chrome`]).
+    pub shed: ChromeShed,
+}
+
+/// Fewer terminal rows than this and a touch device's single zone gives up
+/// chrome (see [`shed_chrome`]).
+pub const SHED_BELOW_ROWS: f32 = 12.0;
+/// Hidden chrome returns only when this many rows still fit beside it. The
+/// gap above [`SHED_BELOW_ROWS`] keeps a window at the edge from flickering.
+pub const UNSHED_AT_ROWS: f32 = 13.0;
+
+/// Chrome a short touch window leaves out. The default hides nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ChromeShed {
+    /// The status bar.
+    pub status: bool,
+    /// The pane header (only ever for a pane alone in its zone).
+    pub pane_header: bool,
+    /// The tab bar.
+    pub tabbar: bool,
+    /// The masthead.
+    pub masthead: bool,
+}
+
+impl ChromeShed {
+    /// Everything hidden in either.
+    fn union(self, other: Self) -> Self {
+        Self {
+            status: self.status || other.status,
+            pane_header: self.pane_header || other.pane_header,
+            tabbar: self.tabbar || other.tabbar,
+            masthead: self.masthead || other.masthead,
+        }
+    }
+
+    /// Whether everything hidden here is hidden in `other` too.
+    #[must_use]
+    pub fn within(self, other: Self) -> bool {
+        (!self.status || other.status)
+            && (!self.pane_header || other.pane_header)
+            && (!self.tabbar || other.tabbar)
+            && (!self.masthead || other.masthead)
+    }
+}
+
+/// What [`shed_chrome`] needs beside the layout's own input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShedRequest {
+    /// A terminal row's height, physical px.
+    pub row: f32,
+    /// What is hidden now.
+    pub current: ChromeShed,
+    /// The pane header may go: one pane is on screen, and nothing the user
+    /// needs is only in its header.
+    pub pane_header: bool,
+    /// The masthead may go: the key row is there to open the palette.
+    pub masthead: bool,
+    /// The pin strip's share of the center, while it is shown.
+    pub pin_strip: Option<f32>,
+}
+
+/// The chrome to hide so that [`SHED_BELOW_ROWS`] terminal rows fit in the
+/// center zone, or all that may go when even that is not enough. The order is
+/// status bar, pane header, tab bar, masthead. Nothing goes while a side zone
+/// shares the window. [`LayoutInput::shed`] is ignored.
+///
+/// Pure, and settled: feeding the answer back as [`ShedRequest::current`]
+/// gives the same answer. For a given `current`, a larger window never hides
+/// more.
+#[must_use]
+pub fn shed_chrome(input: &LayoutInput, req: &ShedRequest) -> ChromeShed {
+    let one_zone = is_narrow(input) || (input.sidebar.is_none() && input.panel.is_none());
+    let mut shed = ChromeShed::default();
+    if !one_zone {
+        return shed;
+    }
+    let s = input.scale.max(0.25);
+    let window_h = safe_area(input.size, input.insets).h;
+    let enough = |shed: ChromeShed| {
+        let b = bands(&LayoutInput { shed, ..*input }, window_h, s);
+        let center = (b.body - b.tabbar).max(0.0);
+        let pane = center - req.pin_strip.map_or(0.0, |r| pin_strip_h(center, r, s));
+        let header = pane_header_h(shed, s);
+        let content = pane - header - snap(space::XXS * s) - snap(PANE_PAD * s);
+        // Showing something that is hidden now takes the larger margin.
+        let rows = if req.current.within(shed) {
+            SHED_BELOW_ROWS
+        } else {
+            UNSHED_AT_ROWS
+        };
+        content >= rows * req.row.max(1.0)
+    };
+    let steps = [
+        (
+            true,
+            ChromeShed {
+                status: true,
+                ..shed
+            },
+        ),
+        (
+            req.pane_header,
+            ChromeShed {
+                pane_header: true,
+                ..shed
+            },
+        ),
+        (
+            true,
+            ChromeShed {
+                tabbar: true,
+                ..shed
+            },
+        ),
+        (
+            req.masthead,
+            ChromeShed {
+                masthead: true,
+                ..shed
+            },
+        ),
+    ];
+    for (_, part) in steps.into_iter().filter(|(may, _)| *may) {
+        if enough(shed) {
+            break;
+        }
+        shed = shed.union(part);
+    }
+    shed
+}
+
+/// The heights (physical px) of the window's horizontal bands.
+struct Bands {
+    masthead: f32,
+    status: f32,
+    /// [`LayoutInput::bottom_band`].
+    bottom: f32,
+    /// What the columns get.
+    body: f32,
+    /// The tab bar, at the top of the center's column.
+    tabbar: f32,
+}
+
+fn bands(input: &LayoutInput, h: f32, s: f32) -> Bands {
+    let unless = |hidden: bool, logical: f32| if hidden { 0.0 } else { snap(logical * s) };
+    let masthead = unless(input.shed.masthead, MASTHEAD_H).min(h);
+    let status = unless(input.shed.status, STATUS_H).min((h - masthead).max(0.0));
+    let bottom = snap(input.bottom_band.max(0.0) * s).min((h - masthead - status).max(0.0));
+    let body = (h - masthead - status - bottom).max(0.0);
+    let tabbar = unless(input.shed.tabbar, TABBAR_H).min(body);
+    Bands {
+        masthead,
+        status,
+        bottom,
+        body,
+        tabbar,
+    }
+}
+
+/// The pin strip's height in a center `center_h` px tall.
+fn pin_strip_h(center_h: f32, ratio: f32, s: f32) -> f32 {
+    snap((center_h * ratio.clamp(0.08, 0.55)).max(snap(PANE_HEADER_H * s))).min(center_h)
+}
+
+/// The center panes' header height.
+fn pane_header_h(shed: ChromeShed, s: f32) -> f32 {
+    if shed.pane_header {
+        0.0
+    } else {
+        snap(PANE_HEADER_H * s)
+    }
 }
 
 /// Main content zone selected when the shared layout collapses for a narrow
@@ -229,6 +400,8 @@ pub struct TabGeom {
 pub struct Layout {
     /// Scale factor used.
     pub scale: f32,
+    /// Chrome left out to free terminal rows ([`LayoutInput::shed`]).
+    pub shed: ChromeShed,
     /// The usable window: all of it, less [`LayoutInput::insets`]. Dialogs,
     /// menus and toasts are placed inside it too.
     pub window: Rect,
@@ -300,13 +473,16 @@ pub fn compute_with_pins(
     let s = input.scale.max(0.25);
     let window = safe_area(input.size, input.insets);
     let (w, h) = (window.w, window.h);
-    let mh = snap(MASTHEAD_H * s).min(h);
-    let sh = snap(STATUS_H * s).min((h - mh).max(0.0));
-    let body_y = window.y + mh;
     // The reserved band (the touch key row) spans the window above the
     // status bar: every column above it is that much shorter.
-    let band = snap(input.bottom_band.max(0.0) * s).min((h - mh - sh).max(0.0));
-    let body_h = (h - mh - sh - band).max(0.0);
+    let Bands {
+        masthead: mh,
+        status: sh,
+        bottom: band,
+        body: body_h,
+        tabbar: th,
+    } = bands(input, h, s);
+    let body_y = window.y + mh;
     let center_min = CENTER_MIN * s;
     let mut sw = input
         .sidebar
@@ -338,12 +514,10 @@ pub fn compute_with_pins(
     let panel_edge = panel.map(|r| Rect::new(r.x - half_edge, r.y, edge, r.h));
     let main_x = window.x + sw;
     let main_w = (w - sw - pw).max(0.0);
-    let th = snap(TABBAR_H * s).min(body_h);
     let tabbar = Rect::new(main_x, body_y, main_w, th);
     let center_all = Rect::new(main_x, body_y + th, main_w, (body_h - th).max(0.0));
     let strip_h = if !pinned.is_empty() && strip_visible {
-        snap((center_all.h * strip_ratio.clamp(0.08, 0.55)).max(snap(PANE_HEADER_H * s)))
-            .min(center_all.h)
+        pin_strip_h(center_all.h, strip_ratio, s)
     } else {
         0.0
     };
@@ -360,7 +534,7 @@ pub fn compute_with_pins(
     let new_w = snap(NEW_TAB_W * s);
     let avail = (main_w - new_w).max(0.0);
     let mut tabs = Vec::new();
-    if input.tabs > 0 {
+    if input.tabs > 0 && !input.shed.tabbar {
         // As many tabs as fit at the minimum width; the width left over is
         // shared among them (up to the maximum), so no space sits unused.
         let fit = ((avail / (TAB_MIN * s)).floor() as usize).max(1);
@@ -382,7 +556,7 @@ pub fn compute_with_pins(
     let new_tab = Rect::new(
         main_x + tabs.len() as f32 * tabs.first().map_or(0.0, |t| t.rect.w),
         body_y,
-        new_w,
+        if input.shed.tabbar { 0.0 } else { new_w },
         th,
     );
 
@@ -408,7 +582,7 @@ pub fn compute_with_pins(
     };
 
     let (panes, splitters) = match tree {
-        Some(t) => center_layout(t, center, s),
+        Some(t) => center_layout_with_header(t, center, s, pane_header_h(input.shed, s)),
         None => (Vec::new(), Vec::new()),
     };
     let pin_panes = pin_strip.map_or_else(Vec::new, |strip| {
@@ -429,8 +603,17 @@ pub fn compute_with_pins(
             })
             .collect()
     });
+    // A hidden masthead leaves no control behind, not even off its edge.
+    let mast = |r: Rect| {
+        if input.shed.masthead {
+            Rect::new(window.x, window.y, 0.0, 0.0)
+        } else {
+            r
+        }
+    };
     Layout {
         scale: s,
+        shed: input.shed,
         window,
         masthead: Rect::new(window.x, window.y, w, mh),
         sidebar,
@@ -448,11 +631,11 @@ pub fn compute_with_pins(
         splitters,
         tabs,
         new_tab,
-        mast_palette,
-        mast_sidebar,
-        mast_panel,
-        mast_tui,
-        mast_terminal: Rect::new(mast_sidebar.x, by, 0.0, 0.0),
+        mast_palette: mast(mast_palette),
+        mast_sidebar: mast(mast_sidebar),
+        mast_panel: mast(mast_panel),
+        mast_tui: mast(mast_tui),
+        mast_terminal: mast(Rect::new(mast_sidebar.x, by, 0.0, 0.0)),
     }
 }
 
@@ -535,12 +718,14 @@ pub fn compute_adaptive_with_pins(
     // a dead end (and the panes' own zone shows which one is current).
     let s = input.scale.max(0.25);
     let terminal_w = snap(size::MAST_TERMINAL_W * s);
-    layout.mast_terminal = Rect::new(
-        layout.mast_sidebar.x - snap(space::XS * s) - terminal_w,
-        layout.mast_sidebar.y,
-        terminal_w,
-        layout.mast_sidebar.h,
-    );
+    if !input.shed.masthead {
+        layout.mast_terminal = Rect::new(
+            layout.mast_sidebar.x - snap(space::XS * s) - terminal_w,
+            layout.mast_sidebar.y,
+            terminal_w,
+            layout.mast_sidebar.h,
+        );
+    }
     if selected == NarrowZone::Center {
         return layout;
     }
@@ -577,8 +762,17 @@ fn to_px(r: CellRect) -> Rect {
 
 /// Panes and split borders inside `center`.
 pub fn center_layout(tree: &CenterTree, center: Rect, s: f32) -> (Vec<PaneGeom>, Vec<Splitter>) {
+    center_layout_with_header(tree, center, s, snap(PANE_HEADER_H * s))
+}
+
+/// [`center_layout`] with panes whose header is `header` physical px tall.
+fn center_layout_with_header(
+    tree: &CenterTree,
+    center: Rect,
+    s: f32,
+    header: f32,
+) -> (Vec<PaneGeom>, Vec<Splitter>) {
     let cells = to_cells(center);
-    let header = snap(PANE_HEADER_H * s);
     let pad = snap(PANE_PAD * s);
     let panes = tree
         .layout(cells)
@@ -592,8 +786,22 @@ pub fn center_layout(tree: &CenterTree, center: Rect, s: f32) -> (Vec<PaneGeom>,
 }
 
 /// One pane's rects, with the header shed to fit `outer.w` (see [`HeaderShed`]).
+/// With no `header` its controls are empty rects.
 pub(crate) fn pane_geom(id: PaneId, outer: Rect, header: f32, pad: f32, s: f32) -> PaneGeom {
     let hh = header.min(outer.h);
+    if header <= 0.0 {
+        let none = Rect::new(outer.x, outer.y, 0.0, 0.0);
+        return PaneGeom {
+            id,
+            outer,
+            header: Rect::new(outer.x, outer.y, outer.w, 0.0),
+            content: inset(outer, pad, snap(space::XXS * s), pad, pad),
+            mode: none,
+            buttons: [none; 4],
+            overflow: none,
+            shed: HeaderShed::Overflow,
+        };
+    }
     let b = snap(size::ICON_BUTTON * s);
     let by = outer.y + snap((hh - b) / 2.0);
     let gap = snap(size::ICON_BUTTON_GAP * s);
@@ -1099,6 +1307,7 @@ impl Layout {
     pub fn stamp(&self) -> u64 {
         let mut h = InputHasher::new();
         h.f32(self.scale)
+            .put(&self.shed)
             .rect(self.window)
             .rect(self.masthead)
             .opt_rect(self.sidebar)
@@ -1144,6 +1353,7 @@ mod tests {
             tabs: 2,
             bottom_band: 0.0,
             insets: Insets::default(),
+            shed: ChromeShed::default(),
         }
     }
 
@@ -1391,6 +1601,114 @@ mod tests {
             with.tabbar, base.tabbar,
             "the band takes from the bottom only"
         );
+    }
+
+    /// A touch window with only the panes on screen, the key row up, 17 px
+    /// terminal rows and one interactive pane.
+    fn touch(w: f32, h: f32, current: ChromeShed) -> (ChromeShed, Layout) {
+        let base = LayoutInput {
+            sidebar: None,
+            panel: None,
+            bottom_band: 48.0,
+            ..input(w, h)
+        };
+        let shed = shed_chrome(
+            &base,
+            &ShedRequest {
+                row: 17.0,
+                current,
+                pane_header: true,
+                masthead: true,
+                pin_strip: None,
+            },
+        );
+        let l = compute(&LayoutInput { shed, ..base }, Some(&CenterTree::Leaf(1)));
+        (shed, l)
+    }
+
+    fn rows(l: &Layout) -> f32 {
+        (l.panes[0].content.h / 17.0).floor()
+    }
+
+    #[test]
+    fn a_short_touch_window_sheds_chrome_in_order_until_the_rows_fit() {
+        let none = ChromeShed::default();
+        for (w, h) in [(360.0, 800.0), (360.0, 500.0)] {
+            let (shed, l) = touch(w, h, none);
+            assert_eq!(shed, none, "{w}x{h} has room for everything");
+            assert!(rows(&l) >= 12.0);
+        }
+
+        // Landscape: the status bar is not enough, the pane header is.
+        let (shed, l) = touch(800.0, 360.0, none);
+        let two = ChromeShed {
+            status: true,
+            pane_header: true,
+            ..none
+        };
+        assert_eq!(shed, two);
+        assert_eq!((l.status.h, l.panes[0].header.h), (0.0, 0.0));
+        assert_eq!((l.masthead.h, l.tabbar.h), (MASTHEAD_H, TABBAR_H));
+        assert_eq!(l.panes[0].mode.w + l.panes[0].buttons[3].w, 0.0);
+        assert!(rows(&l) >= 12.0);
+
+        // Landscape with the keyboard open: only the pane and the key row.
+        let (shed, l) = touch(800.0, 160.0, none);
+        assert!(shed.status && shed.pane_header && shed.tabbar && shed.masthead);
+        assert!(rows(&l) >= 4.0, "{} rows", rows(&l));
+        assert_eq!(l.bottom_band, Rect::new(0.0, 112.0, 800.0, 48.0));
+        assert_eq!(l.center, Rect::new(0.0, 0.0, 800.0, 112.0));
+        assert!(l.tabs.is_empty());
+        for r in [
+            l.masthead,
+            l.tabbar,
+            l.new_tab,
+            l.mast_palette,
+            l.mast_sidebar,
+            l.mast_panel,
+            l.mast_tui,
+            l.mast_terminal,
+        ] {
+            assert!(r.is_empty(), "{r:?} is left behind");
+        }
+
+        assert_eq!(touch(800.0, 800.0, shed).0, none, "space brings it back");
+    }
+
+    #[test]
+    fn chrome_returns_only_past_the_gap() {
+        let none = ChromeShed::default();
+        // Everything takes 186 px here: 390 leaves exactly 12 rows, 407 has 13.
+        let (hidden, _) = touch(800.0, 389.0, none);
+        assert!(hidden.status);
+        assert_eq!(touch(800.0, 390.0, none).0, none);
+        assert_eq!(touch(800.0, 390.0, hidden).0, hidden);
+        assert_eq!(touch(800.0, 406.0, hidden).0, hidden);
+        assert_eq!(touch(800.0, 407.0, hidden).0, none);
+    }
+
+    #[test]
+    fn shedding_keeps_what_the_user_could_not_do_without() {
+        let base = LayoutInput {
+            sidebar: None,
+            panel: None,
+            ..input(800.0, 100.0)
+        };
+        let req = ShedRequest {
+            row: 17.0,
+            current: ChromeShed::default(),
+            pane_header: false,
+            masthead: false,
+            pin_strip: None,
+        };
+        let shed = shed_chrome(&base, &req);
+        assert!(shed.status && shed.tabbar && !shed.pane_header && !shed.masthead);
+        // A side zone beside the panes: not the one-zone case.
+        let beside = LayoutInput {
+            sidebar: Some(SIDEBAR_DEFAULT),
+            ..base
+        };
+        assert_eq!(shed_chrome(&beside, &req), ChromeShed::default());
     }
 
     #[test]
@@ -1784,6 +2102,7 @@ mod tests {
                         tabs: 1,
                         bottom_band: 0.0,
                         insets: Insets::default(),
+                        shed: ChromeShed::default(),
                     },
                     None,
                 );

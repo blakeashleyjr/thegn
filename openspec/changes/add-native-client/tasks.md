@@ -402,6 +402,8 @@ workspace = true` is already enforced for every member; hook landed in A1 with
 - [ ] 8.3 Adaptive layout: one zone at a time on narrow screens.
       THE-2544 verifies touch navigation between the terminal, sidebar and
       panel when the narrow layout shows one zone at a time.
+      THE-5337 hides chrome in a short touch window so that the terminal keeps
+      its rows, and adds a More key while the masthead is hidden.
 - [ ] 8.4 Emulator and simulator smoke test: pair, type, background, resume and
       resnapshot.
 

@@ -232,6 +232,12 @@ interactive terminal has the focus. Tap **Ctrl**, then type a letter on the soft
 keyboard to send that Ctrl key: Ctrl then `c` sends Ctrl-C. Ctrl applies to the
 next input only; a whole word committed at once is sent as plain text.
 
+When a touch window shows only the terminal and fewer than about 12 rows would
+fit, the client hides the status bar, the header of a single pane, the tab bar
+and the masthead, in that order, until enough rows fit. They return when there
+is space again. While the masthead is hidden, the key row has a **More** key
+that opens the command palette.
+
 ## Use the TUI in the graphical window
 
 TUI mode runs the regular `thegn` terminal UI in a daemon session and gives it

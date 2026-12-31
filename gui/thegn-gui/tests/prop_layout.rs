@@ -15,7 +15,7 @@ mod common;
 
 use proptest::prelude::*;
 use thegn_gfx::Rect;
-use thegn_gui::layout::{self, Insets, Layout, LayoutInput};
+use thegn_gui::layout::{self, ChromeShed, Insets, Layout, LayoutInput, ShedRequest};
 use thegn_gui::ui::tokens::{size, space};
 use thegn_ui_core::PaneId;
 use thegn_ui_core::center::{Branch, CenterTree, Dir};
@@ -146,6 +146,7 @@ fn case(allow_stack: bool) -> impl Strategy<Value = Case> {
                     tabs,
                     bottom_band: 0.0,
                     insets,
+                    shed: ChromeShed::default(),
                 },
                 tree: sh.map(|s| build(&s, &mut next)),
             }
@@ -451,6 +452,45 @@ proptest! {
             if w != a {
                 prop_assert_ne!(w.stamp(), a.stamp(), "different layouts share a stamp");
             }
+        }
+    }
+}
+
+// ---- chrome shedding ------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(common::cfg(512))]
+
+    /// Growing the window (either way, a step at a time, from any state) never
+    /// hides more chrome, and the answer is settled at every step.
+    #[test]
+    fn growing_the_window_never_hides_more_chrome(
+        c in case(false),
+        key_row in any::<bool>(),
+        row in 6.0f32..80.0,
+        pane_header in any::<bool>(),
+        masthead in any::<bool>(),
+        pin_strip in prop::option::of(0.0f32..1.0),
+        start in any::<(bool, bool, bool, bool)>(),
+        steps in prop::collection::vec((0u32..120, 0u32..120), 1..24),
+    ) {
+        let mut input = LayoutInput { bottom_band: if key_row { 48.0 } else { 0.0 }, ..c.input };
+        let mut req = ShedRequest {
+            row,
+            current: ChromeShed { status: start.0, pane_header: start.1, tabbar: start.2, masthead: start.3 },
+            pane_header,
+            masthead,
+            pin_strip,
+        };
+        req.current = layout::shed_chrome(&input, &req);
+        for (dw, dh) in steps {
+            input.size.0 += dw as f32;
+            input.size.1 += dh as f32;
+            let next = layout::shed_chrome(&input, &req);
+            prop_assert!(next.within(req.current), "{:?} hides {next:?}, more than {:?}", input.size, req.current);
+            prop_assert!((pane_header || !next.pane_header) && (masthead || !next.masthead));
+            req.current = next;
+            prop_assert_eq!(layout::shed_chrome(&input, &req), next, "not settled");
         }
     }
 }

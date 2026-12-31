@@ -337,6 +337,7 @@ fn fullscreen_stays_clear_of_the_system_bars() {
             bottom: 840.0,
             ..Default::default()
         },
+        shed: layout::ChromeShed::default(),
     };
     let l = fullscreen(layout::compute(&input, None), 7);
     let safe = thegn_gfx::Rect::new(0.0, 63.0, 1080.0, 1497.0);
@@ -354,6 +355,7 @@ fn fullscreen_gives_the_pane_the_whole_window_and_draws_no_chrome() {
         tabs: 2,
         bottom_band: 0.0,
         insets: layout::Insets::default(),
+        shed: layout::ChromeShed::default(),
     };
     let base = layout::compute(&input, None);
     assert!(

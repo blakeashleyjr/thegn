@@ -755,6 +755,9 @@ pub struct App {
     pub touch_device: bool,
     /// Whether Ctrl is latched by the touch accessory row.
     pub touch_control: bool,
+    /// The chrome hidden as of the last event: [`layout::shed_chrome`] shows
+    /// it again only past a gap.
+    chrome_shed: layout::ChromeShed,
 }
 
 /// How long the pointer rests on an icon button before its tooltip shows.
@@ -918,6 +921,7 @@ impl App {
             daemon_theme: None,
             touch_device: false,
             touch_control: false,
+            chrome_shed: layout::ChromeShed::default(),
         }
     }
 
@@ -1037,6 +1041,7 @@ impl App {
                 0.0
             },
             insets: self.insets,
+            shed: layout::ChromeShed::default(),
         }
     }
 
@@ -1116,6 +1121,11 @@ impl App {
         if drawer {
             input.bottom_band += drawer_h;
         }
+        if focus == Focus::Center
+            && let Some(tree) = &center_tree
+        {
+            input.shed = self.chrome_to_shed(&input, tree, drawer);
+        }
         let mut l = layout::compute_adaptive_with_pins(
             &input,
             center_tree.as_ref(),
@@ -1128,6 +1138,45 @@ impl App {
             l.dock_drawer(id, drawer_h);
         }
         self.tui_layout(l)
+    }
+
+    /// The chrome a touch device hides to show enough rows of `tree`, the
+    /// center's panes (see [`layout::shed_chrome`]).
+    fn chrome_to_shed(
+        &self,
+        input: &LayoutInput,
+        tree: &CenterTree,
+        drawer: bool,
+    ) -> layout::ChromeShed {
+        if !self.touch_device {
+            return layout::ChromeShed::default();
+        }
+        // An observer pane has no key row, so the masthead stays to open the
+        // palette, and the pane header to make the pane interactive.
+        let key_row = self.focused().is_some_and(|pane| pane.interactive);
+        let pins = self.session.pin_strip();
+        let model = self.session.model();
+        let pin_strip =
+            (!pins.panes.is_empty() && model.pin_strip_visible).then_some(model.pin_strip_ratio);
+        // The key row leaves while the palette or a dialog is open. Count it
+        // all the same, so that opening one does not bring chrome back.
+        let mut input = *input;
+        if key_row && !self.touch_accessory_visible() {
+            input.bottom_band += KEY_ROW_BAND_H;
+        }
+        layout::shed_chrome(
+            &input,
+            &layout::ShedRequest {
+                row: self.cell.1,
+                current: self.chrome_shed,
+                pane_header: key_row
+                    && !drawer
+                    && pin_strip.is_none()
+                    && tree.pane_ids().len() == 1,
+                masthead: key_row,
+                pin_strip,
+            },
+        )
     }
 
     /// Whether the window is too narrow for every configured zone, so one
@@ -1841,6 +1890,13 @@ impl App {
             fx.push(Effect::PersistSetupProgress(Box::new(
                 self.surfaces.prefs.clone(),
             )));
+        }
+        if self.touch_device || self.chrome_shed != layout::ChromeShed::default() {
+            let shed = self.layout_within(self.focus, self.insets).shed;
+            if shed != self.chrome_shed {
+                self.chrome_shed = shed;
+                self.geometry();
+            }
         }
         if self.damage.full || self.damage.chrome || self.damage.switch {
             self.sync_sizes(&mut fx);

@@ -336,7 +336,9 @@ fn a_keyboard_in_landscape_leaves_the_caret_and_the_key_row_whole() {
                 assert!(rect.y >= caret.y + caret.h, "a key covers the caret");
             }
         }
-        assert_eq!(keys, 8, "bottom {bottom}");
+        // The masthead is hidden, so More joins the eight keys.
+        assert_eq!(l.masthead.h, 0.0, "bottom {bottom}");
+        assert_eq!(keys, 9, "bottom {bottom}");
     }
 
     a.update(UiEvent::Insets(closed));
