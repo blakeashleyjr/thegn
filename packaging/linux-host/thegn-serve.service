@@ -1,0 +1,42 @@
+[Unit]
+Description=thegn server
+# Setup, admin commands and the seal key: packaging/linux-host/README.md
+Documentation=https://github.com/blakeashleyjr/thegn/blob/main/packaging/linux-host/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=thegn
+Group=thegn
+ExecStart=/usr/local/bin/thegn serve --no-pair-url
+
+# systemd creates /var/lib/thegn and /run/thegn, owned by User=. /run/thegn is
+# removed when the service stops, so no stale control socket survives a restart.
+StateDirectory=thegn
+StateDirectoryMode=0700
+RuntimeDirectory=thegn
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/thegn
+Environment=HOME=/var/lib/thegn
+Environment=XDG_STATE_HOME=/var/lib/thegn
+Environment=XDG_RUNTIME_DIR=/run/thegn
+UMask=0077
+
+# Restart after any exit, clean or not. RestartSec= also keeps restarts under
+# the default start limit (5 in 10 s), so systemd never gives up.
+Restart=always
+RestartSec=5
+# The server drains for up to about 20 s on SIGTERM.
+TimeoutStopSec=45
+
+# soft:hard. Panes and agents inherit these limits.
+LimitNOFILE=65536:524288
+# Panes and agents count towards this limit. Past it they are slowed down and
+# their memory is reclaimed, which leaves room for SSH and the rest of the host.
+MemoryHigh=80%
+# An agent killed for lack of memory must not stop the server and other panes.
+OOMPolicy=continue
+
+[Install]
+WantedBy=multi-user.target

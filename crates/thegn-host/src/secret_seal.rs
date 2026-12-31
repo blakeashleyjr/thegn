@@ -83,10 +83,11 @@ impl SystemdCredsSealKeySource {
             .context(
                 "CREDENTIALS_DIRECTORY is unset; run thegn under a systemd unit with LoadCredentialEncrypted=",
             )?;
-        let key = thegn_core::fsperm::read_private_secret_file(&directory.join(name), 64 * 1024)
-            .map_err(|error| {
-                anyhow::anyhow!("systemd credential {name} is unavailable or denied: {error:?}")
-            })?;
+        let key =
+            thegn_core::fsperm::read_service_credential_file(&directory.join(name), 64 * 1024)
+                .map_err(|error| {
+                    anyhow::anyhow!("systemd credential {name} is unavailable or denied: {error:?}")
+                })?;
         if key.is_empty() {
             bail!("systemd credential {name} contains no key material");
         }
@@ -564,8 +565,21 @@ mod tests {
             b"systemd-fixture-key"
         );
 
-        thegn_core::fsperm::set_mode_for_test(&path, 0o644).unwrap();
-        assert!(source.read_from(Some(dir.path().into())).is_err());
+        // With `User=`, systemd grants read access through an ACL, whose mask
+        // makes the mode read 0440.
+        thegn_core::fsperm::set_mode_for_test(&path, 0o440).unwrap();
+        assert_eq!(
+            source.read_from(Some(dir.path().into())).unwrap(),
+            b"systemd-fixture-key"
+        );
+
+        for mode in [0o460, 0o450, 0o444, 0o644] {
+            thegn_core::fsperm::set_mode_for_test(&path, mode).unwrap();
+            assert!(
+                source.read_from(Some(dir.path().into())).is_err(),
+                "{mode:o}"
+            );
+        }
 
         let unset = source.read_from(None).unwrap_err().to_string();
         assert!(unset.contains("CREDENTIALS_DIRECTORY"), "{unset}");

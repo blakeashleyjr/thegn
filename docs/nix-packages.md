@@ -37,6 +37,10 @@ To run the published image on AWS (EC2, an EBS volume at `/data`, no public
 ingress, the seal key from KMS or Secrets Manager), follow
 [packaging/aws-host/README.md](../packaging/aws-host/README.md).
 
+To run `thegn serve` without a container on a plain Linux server, use the systemd
+unit in [packaging/linux-host/README.md](../packaging/linux-host/README.md). It
+keeps state in `/var/lib/thegn` instead of `/data`.
+
 ## Server operating contract
 
 The server image and its per-host recipes share one contract:
@@ -112,9 +116,10 @@ The server image and its per-host recipes share one contract:
   idle-exits even at the default, and pinning zero keeps that intent explicit
   for any daemon on a server host.
 - Run the server under a restart-always supervisor: Fly `[[restart]] policy =
-"always"`, systemd `Restart=always`, or the host's equivalent. The supervisor
-  must forward SIGTERM and treat a non-zero server exit as a failed unit or
-  machine.
+"always"`, systemd `Restart=always`
+  ([Linux host recipe](../packaging/linux-host/README.md)), or the host's
+  equivalent. The supervisor must forward SIGTERM and treat a non-zero server
+  exit as a failed unit or machine.
 - `[serve] health_bind` is optional. When set, it is a second, unauthenticated
   listener serving only `GET /health` and `GET /ready`; readiness reflects the
   state database, daemon admission, and configured Iroh relay. Bind it only on

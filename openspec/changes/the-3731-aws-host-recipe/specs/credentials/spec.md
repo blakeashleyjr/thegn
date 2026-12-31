@@ -22,6 +22,8 @@ IMDSv2, and SHALL NOT put key material or credentials in errors.
 #### Scenario: Seal key from a systemd credential
 
 - **WHEN** `key_source` is `systemd-creds:NAME` and systemd provides `NAME` in
-  `$CREDENTIALS_DIRECTORY` readable only by its owner
-- **THEN** the credential is the key; a group- or world-readable credential, a
-  name with a path separator, or an unset directory leaves sealing unavailable
+  `$CREDENTIALS_DIRECTORY`, with mode 0400, or 0440 where systemd grants the
+  unit's `User=` access through an ACL
+- **THEN** the credential is the key; a group-writable or world-accessible
+  credential, a name with a path separator, or an unset directory leaves
+  sealing unavailable

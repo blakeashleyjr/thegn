@@ -532,19 +532,44 @@ impl std::error::Error for SecretFileError {}
 /// are refused. The managed store uses the separate stricter no-follow checks above.
 /// The returned string is trimmed; callers treat an empty value as missing.
 pub fn read_owner_only_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
-    read_secret_file(path, max_bytes, true)
+    read_secret_file(path, max_bytes, GroupAccess::Warn)
 }
 
 /// Read a host credential from one open handle and refuse all group or world access.
 /// The returned string is trimmed; callers validate its format after trimming.
 pub fn read_private_secret_file(path: &Path, max_bytes: u64) -> Result<String, SecretFileError> {
-    read_secret_file(path, max_bytes, false)
+    read_secret_file(path, max_bytes, GroupAccess::Refuse)
+}
+
+/// Read a systemd service credential from one open handle.
+///
+/// For a unit with `User=`, systemd keeps the file owned by root with mode `0400` and grants the
+/// service user read access through a POSIX ACL. The ACL mask shows up as the group bits, so the
+/// mode reads `0440` although no group has access. Group read is therefore accepted; group write
+/// or execute and all world access are refused.
+/// The returned string is trimmed; callers validate its format after trimming.
+pub fn read_service_credential_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, SecretFileError> {
+    read_secret_file(path, max_bytes, GroupAccess::ReadOnly)
+}
+
+/// What a secret file's group permission bits may be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupAccess {
+    /// Any group bit is refused.
+    Refuse,
+    /// Group read is accepted silently; group write and execute are refused.
+    ReadOnly,
+    /// Any group bit is accepted with a one-time warning.
+    Warn,
 }
 
 fn read_secret_file(
     path: &Path,
     max_bytes: u64,
-    allow_group_access: bool,
+    group_access: GroupAccess,
 ) -> Result<String, SecretFileError> {
     let file = open_regular_file_following(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -576,13 +601,18 @@ fn read_secret_file(
                 path.display()
             )));
         }
-        if !allow_group_access && mode & 0o070 != 0 {
+        let refused_group_bits = match group_access {
+            GroupAccess::Refuse => 0o070,
+            GroupAccess::ReadOnly => 0o030,
+            GroupAccess::Warn => 0,
+        };
+        if mode & refused_group_bits != 0 {
             return Err(SecretFileError::Refused(format!(
                 "secret file {} is group-accessible (mode {mode:o}); refusing to read it (remove group permission bits)",
                 path.display()
             )));
         }
-        if allow_group_access && mode & 0o070 != 0 {
+        if group_access == GroupAccess::Warn && mode & 0o070 != 0 {
             warn_group_access_once(path);
         }
     }

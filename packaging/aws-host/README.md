@@ -155,21 +155,8 @@ that replacement at `/dev/sdf`, regenerate user data with its replacement volume
 the managed `/data` fstab entry and mount it, then restart the unit with the previous tag. The renderer verifies that
 the UUID mounted at `/data` is the requested volume before it starts the server.
 
-## Plain Linux alternative: systemd credentials
+## Plain Linux alternative
 
-Outside AWS, run `thegn serve` directly under systemd and give it the seal key as an encrypted service credential, read
-with `key_source = "systemd-creds:thegn-seal"`:
-
-```sh
-openssl rand -base64 32 | sudo systemd-creds encrypt --name=thegn-seal - /etc/credstore.encrypted/thegn-seal
-```
-
-```ini
-[Service]
-User=thegn
-LoadCredentialEncrypted=thegn-seal:/etc/credstore.encrypted/thegn-seal
-ExecStart=/usr/local/bin/thegn serve --no-pair-url
-```
-
-systemd decrypts the credential (bound to the machine's TPM2 or host key) into `$CREDENTIALS_DIRECTORY` for the service
-only. The credential must not be group- or world-readable.
+Outside AWS, run `thegn serve` directly under systemd with the [Linux host recipe](../linux-host/README.md). It ships
+the unit and shows how to give the server its seal key as an encrypted systemd credential
+(`key_source = "systemd-creds:thegn-seal"`).
