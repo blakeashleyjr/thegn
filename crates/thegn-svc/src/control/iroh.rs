@@ -885,14 +885,16 @@ mod tests {
         drop(second_io);
         drop((second_send, second_recv));
 
-        // Releasing one first-connection stream restores one QUIC slot; the
-        // still-open siblings remain independently accepted.
-        drop(active_ios.remove(0));
-        drop(client_streams.remove(0));
+        // Releasing first-connection streams restores QUIC slots; the
+        // still-open siblings remain independently accepted. QUIC announces
+        // freed slots in batches, once more than 1/8 of the window has closed.
+        let batch = MAX_BIDI_STREAMS / 8 + 1;
+        drop(active_ios.drain(..batch));
+        drop(client_streams.drain(..batch));
         let (mut replacement_send, replacement_recv) =
             tokio::time::timeout(Duration::from_secs(2), connection.open_bi())
                 .await
-                .expect("a closed stream releases its connection's capacity")
+                .expect("closed streams release their connection's capacity")
                 .unwrap();
         replacement_send.write_all(b"x").await.unwrap();
         let (replacement_io, replacement_info) =
@@ -1062,7 +1064,8 @@ mod tests {
             send.write_all(b"GET /_lane/peer HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
-            send.shutdown().await.unwrap();
+            // Do not finish `send` yet: the server does not allow HTTP half-close,
+            // so an early EOF can abort the request before it is answered.
             let response = tokio::time::timeout(Duration::from_millis(50), recv.read_to_end(4096))
                 .await
                 .unwrap_or_else(|_| panic!("HTTP sibling request {request_number} exceeded 50 ms"))
