@@ -436,6 +436,15 @@ and unavailable pairing data SHALL remain unknown and make the overall posture
 incomplete unless a known finding already determines the result. An absent
 state database SHALL report an empty pairing set.
 
+The posture report SHALL also flag a host with no usable local backend and no
+defined `[sandbox].default_env`, no memory ceiling in force for local launches,
+hard resource caps that are unavailable, with the reason, and a soft open-file
+limit below 4096. A host launch chosen by configuration SHALL count as a launch
+target. Each of these checks SHALL report `clear`, `review` or `unknown`, and an
+unknown check SHALL make the overall posture incomplete unless a known finding
+already determines the result. Every reviewed or unknown row in the
+human-readable report SHALL give one fix.
+
 #### Scenario: Pairing redeem flood is admission-limited
 
 - **WHEN** unauthenticated `POST /v1/pair` requests exceed 10 per second
@@ -458,6 +467,20 @@ state database SHALL report an empty pairing set.
 
 - **WHEN** the configured TCP bind address is not loopback
 - **THEN** the posture report shows the bind address as a finding
+
+#### Scenario: Server has nowhere to launch and no ceilings
+
+- **WHEN** no local backend is usable, no default environment is defined, and
+  no memory limit is in force
+- **THEN** the posture status is `findings` and names `no_launch_target` and
+  `no_memory_ceiling`, each with one fix
+
+#### Scenario: A resource probe gives no answer
+
+- **WHEN** the user manager or the open-file limit cannot be read and nothing
+  else is flagged
+- **THEN** the affected check is `unknown` and the posture status is
+  `incomplete`
 
 #### Scenario: Ordinary pairing code redeems and attaches
 

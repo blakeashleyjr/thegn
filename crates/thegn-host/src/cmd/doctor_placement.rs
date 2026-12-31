@@ -61,6 +61,21 @@ fn placement() -> thegn_core::cgroup_placement::CgroupPlacement {
     parse_placement(host(), self_cgroup.as_deref(), &file_refs, nice_level())
 }
 
+/// Whether this process's cgroup v2 carries the `memory` controller, which is
+/// what makes a systemd `MemoryMax`/`MemoryHigh` bite. `None` when the cgroup
+/// files cannot be read.
+pub(super) fn memory_controller() -> Option<bool> {
+    let cgroup = read_optional(Path::new("/proc/self/cgroup"))?;
+    // A v1-only host has no unified line, so systemd user scopes get no memory
+    // controller there.
+    let Some(path) = unified_path(&cgroup) else {
+        return Some(false);
+    };
+    let dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    let controllers = read_optional(&dir.join("cgroup.controllers"))?;
+    Some(controllers.split_whitespace().any(|name| name == "memory"))
+}
+
 pub(crate) fn json() -> serde_json::Value {
     let placement = placement();
     serde_json::json!({

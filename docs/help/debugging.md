@@ -45,6 +45,22 @@ and unavailable pairing data are shown as unknown; an absent state database
 means there are no persisted pairings. Unknown checks make the posture
 incomplete unless another known finding already determines the result.
 
+The section also checks what a server needs to run work. Each check is an
+object in `headless_posture` with `state` (`clear`, `review` or `unknown`),
+`detail` and `fix`:
+
+- `no_launch_target`: no local sandbox backend is usable and
+  `[sandbox] default_env` does not name a defined environment. Turning the
+  sandbox off, or setting `backend = "none"`, counts as choosing the host.
+- `no_memory_ceiling`: no memory limit is in force for local launches, because
+  none is configured, it was not applied, or this host cannot enforce it.
+- `hard_caps_unavailable`: CPU and memory caps cannot be enforced; `detail`
+  says which prerequisite is missing.
+- `low_fd_soft_limit`: the soft open-file limit is below 4096. Doctor reads its
+  own limit, so run it from the same login or service context as the server.
+
+Every row that needs attention in the text report ends with one `fix:` line.
+
 The **local agents** row of the sandbox section says whether agents can run on
 this host and why: sandboxed by a named backend, unsandboxed because the
 configuration allows it, refused because no backend is usable, or missing an

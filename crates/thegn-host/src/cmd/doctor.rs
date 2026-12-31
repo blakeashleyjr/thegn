@@ -1264,17 +1264,17 @@ fn limits_json(cfg: &Config) -> serde_json::Value {
 /// live value can differ from this config for entirely legitimate reasons (the
 /// user raised it by hand) and for bad ones (an older thegn, or a nested
 /// instance, wrote a smaller ceiling). Neither is visible from the config alone.
-struct LiveSliceCaps {
+pub(super) struct LiveSliceCaps {
     cpu_quota: Option<String>,
     cpu_weight: Option<String>,
-    memory_high: Option<String>,
+    pub(super) memory_high: Option<String>,
 }
 
 /// Read the live slice properties. `None` when the probe fails, the output is
 /// incomplete, or no usable properties are returned — best-effort, never a
 /// failure: doctor reports what it can observe and stays silent about what it cannot.
 // off-loop: doctor is a synchronous CLI verb
-fn live_slice_caps() -> Option<LiveSliceCaps> {
+pub(super) fn live_slice_caps() -> Option<LiveSliceCaps> {
     let mut command = std::process::Command::new("systemctl");
     command.args([
         "--user",
@@ -9393,7 +9393,9 @@ fn isolation_lines(report: &thegn_core::sandbox_floor::IsolationReport) -> [Stri
 }
 
 /// The local support report for the shell chain (empty when the sandbox is disabled).
-fn local_backend_report(cfg: &Config) -> Vec<thegn_core::sandbox_support::BackendSupport> {
+pub(super) fn local_backend_report(
+    cfg: &Config,
+) -> Vec<thegn_core::sandbox_support::BackendSupport> {
     if !cfg.sandbox.enabled {
         return Vec::new();
     }
@@ -9464,7 +9466,7 @@ fn sanitize_terminal_detail(detail: &str, max_chars: usize) -> String {
 }
 
 /// Resolve the backend and class the local shell would actually enter.
-fn effective_first_ready(
+pub(super) fn effective_first_ready(
     cfg: &Config,
     report: &[thegn_core::sandbox_support::BackendSupport],
 ) -> (Backend, IsolationClass) {

@@ -1,7 +1,11 @@
 //! Host-neutral posture checks for a headless `thegn serve` deployment.
 
-use thegn_core::config::{Config, EnvProviderKind, ModelCredentials};
+use thegn_core::config::{Config, EnvProviderKind, ModelCredentials, PlacementMode};
 use thegn_core::control::{Scope, ScopeSet};
+use thegn_core::sandbox::Backend;
+use thegn_core::sandbox_backend::HostOs;
+use thegn_core::sandbox_cpucap::{CapFacts, CpuCap, mem_bytes};
+use thegn_core::sandbox_matrix::CeilingStrength;
 use thegn_core::secretref::SecretRef;
 use thegn_core::store::{ControlStore, PairingRow};
 
@@ -133,8 +137,332 @@ fn pairing_rows() -> (Option<Vec<PairingRow>>, &'static str) {
     pairing_rows_from_db(super::doctor::doctor_db())
 }
 
+/// The lowest soft open-file limit a server is reported healthy with.
+// mechanism: a doctor reporting threshold; nothing is limited to this value.
+const LOW_FD_SOFT_LIMIT: u64 = 4096;
+
+/// The backend a local launch would enter on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalBackend {
+    Usable(Backend),
+    /// The config asks for unsandboxed host launches, so none is needed.
+    HostByChoice,
+    Missing,
+    /// A backend is installed but its probe gave no verdict.
+    Unknown(String),
+}
+
+/// Host facts behind the launch-target and resource findings, gathered once so
+/// the findings themselves stay pure.
+#[derive(Debug, Clone)]
+struct HostProbes {
+    os: HostOs,
+    backend: LocalBackend,
+    caps: CapFacts,
+    /// Live `MemoryHigh` of the shared slice; the outer `None` means the user
+    /// manager could not be read.
+    slice_memory: Option<Option<String>>,
+    /// Whether the cgroup v2 `memory` controller is available, when readable.
+    memory_controller: Option<bool>,
+    /// `(soft, hard)` open-file limits, when readable.
+    fds: Option<(u64, u64)>,
+}
+
+impl HostProbes {
+    fn detect(cfg: &Config) -> Self {
+        let os = thegn_core::sandbox_backend::host_os();
+        let linux = os == HostOs::Linux;
+        Self {
+            os,
+            backend: local_backend(cfg),
+            caps: thegn_core::sandbox_cpucap::detect_cap_facts(),
+            slice_memory: linux
+                .then(super::doctor::live_slice_caps)
+                .flatten()
+                .map(|live| live.memory_high),
+            memory_controller: linux
+                .then(super::doctor_placement::memory_controller)
+                .flatten(),
+            fds: Some(crate::fd_limit::current()).filter(|limits| *limits != (0, 0)),
+        }
+    }
+}
+
+fn local_backend(cfg: &Config) -> LocalBackend {
+    let report = super::doctor::local_backend_report(cfg);
+    let (selected, _) = super::doctor::effective_first_ready(cfg, &report);
+    local_backend_with(cfg, selected, &report, thegn_core::sandbox_userns::status)
+}
+
+fn local_backend_with(
+    cfg: &Config,
+    selected: Backend,
+    report: &[thegn_core::sandbox_support::BackendSupport],
+    bwrap_status: impl Fn() -> thegn_core::sandbox_userns::UsernsStatus,
+) -> LocalBackend {
+    use thegn_core::sandbox_support::BackendState;
+    use thegn_core::sandbox_userns::UsernsStatus;
+    if !cfg.sandbox.enabled || Backend::from_config(cfg.sandbox.backend) == Some(Backend::None) {
+        return LocalBackend::HostByChoice;
+    }
+    if selected != Backend::None {
+        return LocalBackend::Usable(selected);
+    }
+    // Launch selection folds an inconclusive bwrap probe into "absent"; keep
+    // the distinction here so it is not reported as a verified miss.
+    if report
+        .iter()
+        .any(|row| row.backend == Backend::Bwrap && row.state == BackendState::NotRunning)
+        && let UsernsStatus::Unknown(reason) = bwrap_status()
+    {
+        return LocalBackend::Unknown(reason);
+    }
+    LocalBackend::Missing
+}
+
+/// The result of one launch-target or resource check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Check {
+    Clear(String),
+    Finding { detail: String, fix: String },
+    Unknown { detail: String, fix: String },
+}
+
+impl Check {
+    fn finding(detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::Finding {
+            detail: detail.into(),
+            fix: fix.into(),
+        }
+    }
+
+    fn unknown(detail: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::Unknown {
+            detail: detail.into(),
+            fix: fix.into(),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let (state, detail, fix) = match self {
+            Self::Clear(detail) => ("clear", detail, None),
+            Self::Finding { detail, fix } => ("review", detail, Some(fix)),
+            Self::Unknown { detail, fix } => ("unknown", detail, Some(fix)),
+        };
+        serde_json::json!({ "state": state, "detail": detail, "fix": fix })
+    }
+}
+
+const FIX_USER_MANAGER: &str = "start this login's systemd user manager, then rerun `thegn doctor`";
+
+/// Whether launches have somewhere to run: a usable local backend, or a
+/// `[sandbox] default_env` that is defined.
+fn launch_target(cfg: &Config, backend: &LocalBackend) -> Check {
+    let unknown = match backend {
+        LocalBackend::Usable(backend) => {
+            return Check::Clear(format!("local backend {}", backend.label()));
+        }
+        LocalBackend::HostByChoice => {
+            return Check::Clear("the host, by configuration".into());
+        }
+        LocalBackend::Missing => None,
+        LocalBackend::Unknown(reason) => Some(reason),
+    };
+    let name = cfg.sandbox.default_env.trim();
+    let env = cfg.env.get(name);
+    if let Some(env) = env
+        && env.placement != PlacementMode::Local
+    {
+        return Check::Clear(format!("default environment {name}"));
+    }
+    if let Some(reason) = unknown {
+        return Check::unknown(
+            format!("the bwrap probe gave no verdict ({reason})"),
+            "run `bwrap --unshare-user --ro-bind / / true` to see why the probe fails",
+        );
+    }
+    if env.is_some() {
+        return Check::unknown(
+            format!("default environment {name} is local and its own backend is not probed"),
+            format!("run `thegn env test {name}`"),
+        );
+    }
+    // `default` names the implicit environment, which is `[sandbox]` itself.
+    if !name.is_empty() && name != "default" {
+        return Check::finding(
+            format!("no usable local backend, and default environment {name} is not defined"),
+            format!("define `[env.{name}]`"),
+        );
+    }
+    Check::finding(
+        "no usable local backend and no `sandbox.default_env`",
+        "install or start a backend from `[sandbox] backend_chain`",
+    )
+}
+
+/// The backend whose ceilings apply to a local launch. Without a usable one,
+/// that is the plain host process; bwrap uses the same cap mechanism, so an
+/// inconclusive bwrap probe does not change the answer.
+fn capped_backend(backend: &LocalBackend) -> Backend {
+    match backend {
+        LocalBackend::Usable(backend) => *backend,
+        _ => Backend::None,
+    }
+}
+
+/// Why local launches cannot get an enforced cap, or `None` when they can.
+fn hard_cap_gap(probes: &HostProbes) -> Option<String> {
+    let backend = capped_backend(&probes.backend);
+    match thegn_core::sandbox_matrix::row(backend, probes.os).ceiling {
+        CeilingStrength::Hard => None,
+        CeilingStrength::HostProbed if probes.os == HostOs::Linux => {
+            (probes.caps.cap() != CpuCap::ScopeHard).then(|| probes.caps.hard_cap_gaps().join(", "))
+        }
+        _ => Some(format!(
+            "{} launches have no enforced cap on {}",
+            backend.label(),
+            probes.os.as_str()
+        )),
+    }
+}
+
+/// The one prerequisite to fix first, in the order the cap ladder tests them.
+fn hard_cap_fix(probes: &HostProbes) -> &'static str {
+    if probes.os != HostOs::Linux {
+        "use a container backend, which enforces its own caps"
+    } else if !probes.caps.systemd_run {
+        "install systemd's `systemd-run`"
+    } else if !probes.caps.cgroup_cpu_delegated {
+        "delegate the cgroup v2 cpu controller to the user manager (`Delegate=cpu memory` on `user@.service`)"
+    } else {
+        FIX_USER_MANAGER
+    }
+}
+
+fn hard_caps(probes: &HostProbes) -> Check {
+    if let Some(reason) = hard_cap_gap(probes) {
+        return Check::finding(reason, hard_cap_fix(probes));
+    }
+    let backend = capped_backend(&probes.backend);
+    // The scope prerequisites are inferred from files and sockets. A manager
+    // that then fails to answer leaves the cap unproven.
+    if matches!(backend, Backend::Bwrap | Backend::None) && probes.slice_memory.is_none() {
+        return Check::unknown("the systemd user manager did not answer", FIX_USER_MANAGER);
+    }
+    Check::Clear("enforced".into())
+}
+
+fn sized(value: Option<&str>) -> Option<&str> {
+    value
+        .map(str::trim)
+        .filter(|value| mem_bytes(value).is_some_and(|bytes| bytes > 0))
+}
+
+fn memory_ceiling(cfg: &Config, probes: &HostProbes) -> Check {
+    const FIX_SET: &str = "set `[sandbox.limits] memory`";
+    let limits = &cfg.sandbox.limits;
+    let backend = capped_backend(&probes.backend);
+    let per_launch = sized(limits.memory.as_deref());
+    let own_cgroup = matches!(backend, Backend::Bwrap | Backend::None | Backend::Systemd);
+    if !own_cgroup {
+        // Container engines take the per-launch limit and never join the slice.
+        return match per_launch {
+            Some(_) if backend == Backend::WinJobObject => Check::finding(
+                "the configured memory limit is not enforced for job objects",
+                hard_cap_fix(probes),
+            ),
+            Some(memory) => Check::Clear(format!("{memory} per launch")),
+            None => Check::finding("no per-launch memory limit is configured", FIX_SET),
+        };
+    }
+    // `memory_total` only reaches launches that join the shared slice.
+    let joins_slice = thegn_core::sandbox_cpucap::resolve_cpu_total(
+        limits.cpu_total.as_deref().unwrap_or("auto"),
+        thegn_core::sandbox_cpucap::physical_ncpu(),
+    )
+    .is_some();
+    let total = limits
+        .memory_total
+        .as_deref()
+        .and_then(thegn_core::sandbox_cpucap::resolve_memory_total);
+    if let Some(gap) = hard_cap_gap(probes) {
+        return if per_launch.is_some() || total.is_some() {
+            Check::finding(
+                format!("the configured memory limit is not enforced: {gap}"),
+                hard_cap_fix(probes),
+            )
+        } else {
+            Check::finding("no memory limit is configured", FIX_SET)
+        };
+    }
+    let ceiling = match (per_launch, joins_slice, &probes.slice_memory) {
+        (Some(memory), _, _) => format!("{memory} per launch"),
+        (None, true, Some(Some(memory))) => format!("{memory} across all launches"),
+        (None, true, None) => {
+            return Check::unknown(
+                "the shared slice's memory limit could not be read",
+                FIX_USER_MANAGER,
+            );
+        }
+        (None, _, _) if total.is_some() => {
+            return Check::finding(
+                "`[sandbox.limits] memory_total` is configured but not applied to the shared slice",
+                FIX_SET,
+            );
+        }
+        (None, _, _) => return Check::finding("no memory limit is configured", FIX_SET),
+    };
+    match probes.memory_controller {
+        Some(true) => Check::Clear(ceiling),
+        Some(false) => Check::finding(
+            format!("{ceiling} is set, but the cgroup v2 memory controller is not delegated"),
+            "delegate the memory controller to the user manager (`Delegate=cpu memory` on `user@.service`)",
+        ),
+        None => Check::unknown(
+            format!("{ceiling} is set, but the cgroup controllers could not be read"),
+            "mount cgroup v2 at `/sys/fs/cgroup`",
+        ),
+    }
+}
+
+fn fd_soft_limit(probes: &HostProbes) -> Check {
+    match probes.fds {
+        // Windows has no per-process descriptor limit to read.
+        None if probes.os == HostOs::Windows => Check::Clear("no limit on this platform".into()),
+        None => Check::unknown(
+            "the open-file limit could not be read",
+            "check it with `ulimit -n`",
+        ),
+        Some((soft, hard)) if soft < LOW_FD_SOFT_LIMIT => Check::finding(
+            format!("soft limit {soft} is below {LOW_FD_SOFT_LIMIT}"),
+            if hard < LOW_FD_SOFT_LIMIT {
+                format!(
+                    "raise the hard limit (now {hard}), with `LimitNOFILE={LOW_FD_SOFT_LIMIT}` in a systemd unit"
+                )
+            } else {
+                format!("run `ulimit -n {LOW_FD_SOFT_LIMIT}` before starting the server")
+            },
+        ),
+        Some((soft, _)) if soft >= crate::platform::rlim_infinity() => {
+            Check::Clear("unlimited".into())
+        }
+        Some((soft, _)) => Check::Clear(format!("soft limit {soft}")),
+    }
+}
+
+/// The launch-target and resource checks, keyed by finding name.
+fn host_checks(cfg: &Config, probes: &HostProbes) -> [(&'static str, Check); 4] {
+    [
+        ("no_launch_target", launch_target(cfg, &probes.backend)),
+        ("no_memory_ceiling", memory_ceiling(cfg, probes)),
+        ("hard_caps_unavailable", hard_caps(probes)),
+        ("low_fd_soft_limit", fd_soft_limit(probes)),
+    ]
+}
+
 fn json_with_pairings(
     cfg: &Config,
+    probes: &HostProbes,
     pairings: Option<Vec<PairingRow>>,
     pairing_state: &str,
 ) -> serde_json::Value {
@@ -160,14 +488,23 @@ fn json_with_pairings(
     if bind.is_some() {
         findings.push("non_loopback_tcp_bind");
     }
+    let checks = host_checks(cfg, probes);
+    for (key, check) in &checks {
+        if matches!(check, Check::Finding { .. }) {
+            findings.push(key);
+        }
+    }
+    let host_unknown = checks
+        .iter()
+        .any(|(_, check)| matches!(check, Check::Unknown { .. }));
     let status = if !findings.is_empty() {
         "findings"
-    } else if admin_pairings.is_none() || !unknown_files.is_empty() {
+    } else if admin_pairings.is_none() || !unknown_files.is_empty() || host_unknown {
         "incomplete"
     } else {
         "clean"
     };
-    serde_json::json!({
+    let mut report = serde_json::json!({
         "status": status,
         "findings": findings,
         "keyring_only_secret_refs": keyring,
@@ -177,12 +514,16 @@ fn json_with_pairings(
         "admin_remote_pairings": admin_pairings,
         "pairing_state": pairing_state,
         "non_loopback_tcp_bind": bind,
-    })
+    });
+    for (key, check) in &checks {
+        report[*key] = check.json();
+    }
+    report
 }
 
 pub(crate) fn json(cfg: &Config) -> serde_json::Value {
     let (pairings, state) = pairing_rows();
-    json_with_pairings(cfg, pairings, state)
+    json_with_pairings(cfg, &HostProbes::detect(cfg), pairings, state)
 }
 
 pub(crate) fn report(cfg: &Config) {
@@ -191,6 +532,19 @@ pub(crate) fn report(cfg: &Config) {
 
 fn escaped(value: &str) -> String {
     value.chars().flat_map(char::escape_default).collect()
+}
+
+/// Escape only control characters, so prose keeps its quotes.
+fn printable(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn text(cfg: &Config) -> String {
@@ -203,15 +557,32 @@ fn text_from_report(report: &serde_json::Value) -> String {
         "Headless server posture ({})",
         report["status"].as_str().unwrap_or("unknown")
     )];
-    for (key, label) in [
-        ("keyring_only_secret_refs", "keyring-only SecretRefs"),
-        ("secret_files_not_0600", "secret files not 0600"),
+    for (key, label, fix) in [
+        (
+            "keyring_only_secret_refs",
+            "keyring-only SecretRefs",
+            "point each field at a `file:` or `env:` reference",
+        ),
+        (
+            "secret_files_not_0600",
+            "secret files not 0600",
+            "run `chmod 600` on each file",
+        ),
         (
             "sprites_model_credentials_unset",
             "Sprites model_credentials unset",
+            "set `model_credentials` in each environment's provider table",
         ),
-        ("admin_remote_pairings", "live admin-scoped remote pairings"),
-        ("non_loopback_tcp_bind", "non-loopback TCP bind"),
+        (
+            "admin_remote_pairings",
+            "live admin-scoped remote pairings",
+            "revoke each pairing that no longer needs admin scope",
+        ),
+        (
+            "non_loopback_tcp_bind",
+            "non-loopback TCP bind",
+            "set `[serve] bind` to a loopback address",
+        ),
     ] {
         let value = &report[key];
         let found = if key == "non_loopback_tcp_bind" {
@@ -255,6 +626,27 @@ fn text_from_report(report: &serde_json::Value) -> String {
                 escaped(value.as_str().unwrap_or("unknown"))
             ));
         }
+        if found {
+            lines.push(format!("    fix: {fix}"));
+        }
+    }
+    for (key, label) in [
+        ("no_launch_target", "launch target"),
+        ("no_memory_ceiling", "memory ceiling"),
+        ("hard_caps_unavailable", "hard resource caps"),
+        ("low_fd_soft_limit", "open-file soft limit"),
+    ] {
+        let check = &report[key];
+        lines.push(format!(
+            "  {label:<39} {}",
+            check["state"].as_str().unwrap_or("unknown")
+        ));
+        if let Some(detail) = check["detail"].as_str() {
+            lines.push(format!("    {}", printable(detail)));
+        }
+        if let Some(fix) = check["fix"].as_str() {
+            lines.push(format!("    fix: {}", printable(fix)));
+        }
     }
     if let Some(rows) = report["secret_files_unknown"].as_array() {
         for row in rows {
@@ -264,6 +656,8 @@ fn text_from_report(report: &serde_json::Value) -> String {
                 escaped(row["path"].as_str().unwrap_or("unknown path")),
                 row["reason"].as_str().unwrap_or("unknown reason"),
             ));
+            lines
+                .push("    fix: make the file exist and readable, or correct its path".to_string());
         }
     }
     if report["pairing_state"] == "absent" {
@@ -271,6 +665,10 @@ fn text_from_report(report: &serde_json::Value) -> String {
     } else if report["pairing_state"] == "unavailable" {
         lines.push(
             "  pairing data                            unknown (state database unavailable)"
+                .to_string(),
+        );
+        lines.push(
+            "    fix: run `thegn doctor` as the server's user, on the server's thegn version"
                 .to_string(),
         );
     }
@@ -282,7 +680,7 @@ use thegn_core::outln;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode};
+    use thegn_core::config::{EnvConfig, EnvProviderConfig};
 
     fn pairing(
         scope: &str,
@@ -308,6 +706,286 @@ mod tests {
             device_policy: None,
             bound_peer: None,
         }
+    }
+
+    /// A Linux server on bwrap with an enforced shared memory ceiling.
+    fn healthy_host() -> HostProbes {
+        HostProbes {
+            os: HostOs::Linux,
+            backend: LocalBackend::Usable(Backend::Bwrap),
+            caps: CapFacts {
+                systemd_run: true,
+                cgroup_cpu_delegated: true,
+                user_manager: true,
+                nice: true,
+            },
+            slice_memory: Some(Some("8G".into())),
+            memory_controller: Some(true),
+            fds: Some((65_536, 524_288)),
+        }
+    }
+
+    fn posture(cfg: &Config, probes: &HostProbes) -> serde_json::Value {
+        json_with_pairings(cfg, probes, Some(Vec::new()), "available")
+    }
+
+    /// Assert one check's state and that the overall status and finding list
+    /// agree with it, with every other check clear.
+    fn assert_check(cfg: &Config, probes: &HostProbes, key: &str, state: &str) -> String {
+        let report = posture(cfg, probes);
+        assert_eq!(report[key]["state"], state, "{report}");
+        let (status, findings) = match state {
+            "clear" => ("clean", serde_json::json!([])),
+            "unknown" => ("incomplete", serde_json::json!([])),
+            _ => ("findings", serde_json::json!([key])),
+        };
+        assert_eq!(report["status"], status, "{report}");
+        assert_eq!(report["findings"], findings, "{report}");
+        assert_eq!(report[key]["fix"].is_null(), state == "clear", "{report}");
+        report[key]["detail"].as_str().unwrap().to_string()
+    }
+
+    fn env_with(placement: PlacementMode) -> EnvConfig {
+        EnvConfig {
+            placement,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn launch_target_is_clear_missing_or_unknown() {
+        let key = "no_launch_target";
+        let mut cfg = Config::default();
+        let mut host = healthy_host();
+        assert_check(&cfg, &host, key, "clear");
+
+        host.backend = LocalBackend::HostByChoice;
+        assert_check(&cfg, &host, key, "clear");
+
+        host.backend = LocalBackend::Missing;
+        assert_check(&cfg, &host, key, "review");
+        // An undefined name resolves to no environment at launch.
+        cfg.sandbox.default_env = "remote".into();
+        assert!(assert_check(&cfg, &host, key, "review").contains("remote is not defined"));
+        cfg.env
+            .insert("remote".into(), env_with(PlacementMode::Ssh));
+        assert_check(&cfg, &host, key, "clear");
+        // A local environment still needs a backend on this host.
+        cfg.env
+            .insert("remote".into(), env_with(PlacementMode::Local));
+        assert_check(&cfg, &host, key, "unknown");
+
+        host.backend = LocalBackend::Unknown("timed out".into());
+        cfg.sandbox.default_env.clear();
+        assert!(assert_check(&cfg, &host, key, "unknown").contains("timed out"));
+        cfg.sandbox.default_env = "remote".into();
+        cfg.env
+            .insert("remote".into(), env_with(PlacementMode::Ssh));
+        assert_check(&cfg, &host, key, "clear");
+    }
+
+    #[test]
+    fn local_backend_separates_missing_from_an_inconclusive_probe() {
+        use thegn_core::sandbox_support::{BackendState, BackendSupport};
+        use thegn_core::sandbox_userns::{BwrapFailure, UsernsStatus};
+        let row = |state| BackendSupport {
+            backend: Backend::Bwrap,
+            name: "bwrap".into(),
+            state,
+            isolation: None,
+            remedy: None,
+            caveat: None,
+        };
+        let inconclusive = || UsernsStatus::Unknown("timed out".into());
+        let denied = || UsernsStatus::Denied(BwrapFailure::UidMapDenied);
+        let mut cfg = Config::default();
+        cfg.sandbox.enabled = true;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
+        let installed = [row(BackendState::NotRunning)];
+        let absent = [row(BackendState::NotInstalled)];
+
+        let resolve = |cfg: &Config, selected, rows: &[BackendSupport]| {
+            local_backend_with(cfg, selected, rows, inconclusive)
+        };
+        assert_eq!(
+            resolve(&cfg, Backend::Podman, &installed),
+            LocalBackend::Usable(Backend::Podman)
+        );
+        assert_eq!(
+            resolve(&cfg, Backend::None, &installed),
+            LocalBackend::Unknown("timed out".into())
+        );
+        assert_eq!(resolve(&cfg, Backend::None, &absent), LocalBackend::Missing);
+        assert_eq!(
+            local_backend_with(&cfg, Backend::None, &installed, denied),
+            LocalBackend::Missing
+        );
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+        assert_eq!(
+            resolve(&cfg, Backend::None, &absent),
+            LocalBackend::HostByChoice
+        );
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Auto;
+        cfg.sandbox.enabled = false;
+        assert_eq!(
+            resolve(&cfg, Backend::None, &[]),
+            LocalBackend::HostByChoice
+        );
+    }
+
+    #[test]
+    fn memory_ceiling_is_clear_missing_or_unknown() {
+        let key = "no_memory_ceiling";
+        let mut cfg = Config::default();
+        let mut host = healthy_host();
+        assert!(assert_check(&cfg, &host, key, "clear").contains("8G across all launches"));
+
+        // Launches that do not join the slice are not bound by its ceiling.
+        cfg.sandbox.limits.cpu_total = Some("off".into());
+        assert_check(&cfg, &host, key, "review");
+        cfg.sandbox.limits.cpu_total = None;
+
+        host.slice_memory = Some(None);
+        assert!(assert_check(&cfg, &host, key, "review").contains("no memory limit"));
+        cfg.sandbox.limits.memory_total = Some("16G".into());
+        assert!(assert_check(&cfg, &host, key, "review").contains("not applied"));
+        cfg.sandbox.limits.memory = Some("4g".into());
+        assert!(assert_check(&cfg, &host, key, "clear").contains("4g per launch"));
+
+        host.memory_controller = Some(false);
+        assert_check(&cfg, &host, key, "review");
+        host.memory_controller = None;
+        assert_check(&cfg, &host, key, "unknown");
+
+        // Both checks depend on a manager that did not answer.
+        cfg.sandbox.limits = Default::default();
+        host = healthy_host();
+        host.slice_memory = None;
+        let report = posture(&cfg, &host);
+        assert_eq!(report[key]["state"], "unknown");
+        assert_eq!(report["status"], "incomplete");
+    }
+
+    #[test]
+    fn container_memory_ceiling_needs_a_per_launch_limit() {
+        let key = "no_memory_ceiling";
+        let mut cfg = Config::default();
+        let mut host = healthy_host();
+        host.backend = LocalBackend::Usable(Backend::Podman);
+        // The live slice limit does not bind containers.
+        assert_check(&cfg, &host, key, "review");
+        for (value, state) in [("0", "review"), ("junk", "review"), ("4g", "clear")] {
+            cfg.sandbox.limits.memory = Some(value.into());
+            assert_check(&cfg, &host, key, state);
+        }
+    }
+
+    #[test]
+    fn hard_caps_are_enforced_unavailable_with_a_reason_or_unknown() {
+        let key = "hard_caps_unavailable";
+        let mut cfg = Config::default();
+        cfg.sandbox.limits.memory = Some("4g".into());
+        let mut host = healthy_host();
+        assert_check(&cfg, &host, key, "clear");
+
+        host.slice_memory = None;
+        assert_check(&cfg, &host, key, "unknown");
+
+        // Without the caps the configured memory limit is not enforced either.
+        host.caps.cgroup_cpu_delegated = false;
+        host.caps.user_manager = false;
+        let report = posture(&cfg, &host);
+        assert_eq!(
+            report["findings"],
+            serde_json::json!(["no_memory_ceiling", key])
+        );
+        assert_eq!(
+            report[key]["detail"],
+            "no cgroup v2 cpu delegation, no reachable systemd user manager"
+        );
+        assert!(
+            report[key]["fix"]
+                .as_str()
+                .unwrap()
+                .contains("Delegate=cpu")
+        );
+
+        // A container engine enforces its own caps.
+        host.backend = LocalBackend::Usable(Backend::Podman);
+        assert_check(&cfg, &host, key, "clear");
+
+        host.os = HostOs::MacOs;
+        host.backend = LocalBackend::HostByChoice;
+        assert_eq!(posture(&cfg, &host)[key]["state"], "review");
+    }
+
+    #[test]
+    fn soft_fd_limit_is_clear_low_or_unknown() {
+        let key = "low_fd_soft_limit";
+        let cfg = Config::default();
+        let mut host = healthy_host();
+        for (fds, state) in [
+            (Some((4096, 4096)), "clear"),
+            (Some((4095, 524_288)), "review"),
+            (Some((1024, 1024)), "review"),
+            (None, "unknown"),
+        ] {
+            host.fds = fds;
+            assert_check(&cfg, &host, key, state);
+        }
+        // Raising the soft limit cannot work past a low hard limit.
+        host.fds = Some((1024, 524_288));
+        let fix = |host: &HostProbes| posture(&cfg, host)[key]["fix"].to_string();
+        assert!(fix(&host).contains("ulimit -n 4096"));
+        host.fds = Some((1024, 1024));
+        assert!(fix(&host).contains("LimitNOFILE=4096"));
+    }
+
+    #[test]
+    fn every_reviewed_or_unknown_text_row_gives_one_fix() {
+        let mut cfg = Config::default();
+        cfg.serve.bind = "0.0.0.0:5380".into();
+        let mut host = healthy_host();
+        host.backend = LocalBackend::Missing;
+        host.slice_memory = Some(None);
+        host.caps.systemd_run = false;
+        host.fds = None;
+        let text = text_from_report(&posture(&cfg, &host));
+        let rows: Vec<&str> = text
+            .lines()
+            .filter(|line| line.ends_with(" review") || line.ends_with(" unknown"))
+            .collect();
+        assert_eq!(rows.len(), 5, "{text}");
+        assert_eq!(text.matches("fix: ").count(), rows.len(), "{text}");
+
+        let clean = text_from_report(&posture(&Config::default(), &healthy_host()));
+        assert!(!clean.contains("fix: "), "{clean}");
+        assert!(clean.contains("(clean)"), "{clean}");
+    }
+
+    #[test]
+    fn json_keeps_existing_keys_and_adds_the_host_checks() {
+        let report = posture(&Config::default(), &healthy_host());
+        let mut keys: Vec<_> = report.as_object().unwrap().keys().collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "admin_remote_pairings",
+                "findings",
+                "hard_caps_unavailable",
+                "keyring_only_secret_refs",
+                "low_fd_soft_limit",
+                "no_launch_target",
+                "no_memory_ceiling",
+                "non_loopback_tcp_bind",
+                "pairing_state",
+                "secret_files_not_0600",
+                "secret_files_unknown",
+                "sprites_model_credentials_unset",
+                "status",
+            ]
+        );
     }
 
     #[test]
@@ -367,7 +1045,7 @@ mod tests {
                 ),
                 ..Default::default()
             });
-        let report = json_with_pairings(&cfg, Some(Vec::new()), "available");
+        let report = json_with_pairings(&cfg, &healthy_host(), Some(Vec::new()), "available");
         assert_eq!(report["status"], "incomplete");
         assert_eq!(report["secret_files_unknown"][0]["reason"], "file missing");
 
@@ -509,6 +1187,7 @@ mod tests {
         cfg.serve.bind = "127.0.0.1:5380".into();
         let report = json_with_pairings(
             &cfg,
+            &healthy_host(),
             Some(vec![pairing("read", "token", true, false, Some(i64::MAX))]),
             "available",
         );
