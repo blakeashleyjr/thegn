@@ -701,6 +701,7 @@ for the package format.
 Most list-shaped read surfaces accept `--json` and emit exactly **one
 compact JSON document** on stdout with no ANSI sequences: `wt list` / `list`,
 `repo list`, `repo recent`, `repo provenance`, `env list`, `host list`,
+`host status` (one object),
 `ci runs`, `share list`, `forward list`, `merge list`, `session list`,
 `pair list`, `disk` (and `wt disk --lanes`, which emits the lane inventory as
 one object), `map`,

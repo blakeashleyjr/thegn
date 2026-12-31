@@ -8,7 +8,11 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::Db;
-use crate::remote_health::HealthSample;
+use crate::remote_health::{HealthSample, HostLiveness};
+use crate::store::WorkspaceStore;
+
+/// `ui_state` scope of the per-host [`HostLiveness`] records.
+const LIVENESS_SCOPE: &str = "ssh_host_liveness";
 
 /// Journal rows kept per sandbox.
 pub const EVENTS_PER_SANDBOX: i64 = 500;
@@ -82,6 +86,26 @@ impl Db {
             params![key, now_ms, json, provider_state],
         )?;
         Ok(())
+    }
+
+    /// Whether the SSH host `key` answers. Without a readable record, the time
+    /// of its stored sample is when it was last seen.
+    pub fn host_liveness(&self, key: &str) -> Result<HostLiveness> {
+        if let Some(record) = self
+            .get_ui_state(LIVENESS_SCOPE, key)?
+            .and_then(|text| serde_json::from_str(&text).ok())
+        {
+            return Ok(record);
+        }
+        Ok(HostLiveness {
+            last_seen_ms: self.remote_health(key)?.map(|row| row.sampled_at_ms),
+            ..HostLiveness::default()
+        })
+    }
+
+    /// Store the SSH host `key`'s liveness record.
+    pub fn put_host_liveness(&self, key: &str, record: &HostLiveness) -> Result<()> {
+        self.set_ui_state(LIVENESS_SCOPE, key, &serde_json::to_string(record)?)
     }
 
     /// Append a journal row, then trim `key`'s journal to
@@ -165,6 +189,18 @@ mod tests {
         assert_eq!(second.prev_sample, Some(sample("a")));
         assert_eq!(second.provider_state, None);
         assert_eq!(db.remote_health("other").unwrap(), None);
+    }
+
+    #[test]
+    fn host_liveness_round_trips_and_starts_from_the_stored_sample() {
+        let db = Db::open_memory().unwrap();
+        assert_eq!(db.host_liveness("h").unwrap(), HostLiveness::default());
+        db.put_remote_health("h", 10, &sample("a"), None).unwrap();
+        let mut host = db.host_liveness("h").unwrap();
+        assert_eq!(host.last_seen_ms, Some(10));
+        host.record_failure("timed out", 20);
+        db.put_host_liveness("h", &host).unwrap();
+        assert_eq!(db.host_liveness("h").unwrap(), host);
     }
 
     #[test]

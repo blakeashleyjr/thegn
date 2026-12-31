@@ -723,13 +723,14 @@ impl SshSelectedRunner {
 
     /// Run the read-only health probe
     /// ([`thegn_core::remote_health::PROBE_SCRIPT`]) on the host: its exit code
-    /// and stdout, or why ssh gave neither within `deadline`. It never forwards
+    /// and stdout, or why ssh gave neither within `deadline`. An `Err` means the
+    /// host was not reached (ssh itself exits 255). It never forwards
     /// the ssh agent, whatever the target is set to. Blocking.
     pub fn health_probe(&self, deadline: Duration) -> Result<(i32, String), String> {
         let out = Self::exec_argv(&self.health_probe_argv(), deadline)
             .map_err(|error| error.to_string())?;
         match out.code {
-            Some(0) if !out.timed_out => Ok((0, out.stdout_text())),
+            Some(code) if !out.timed_out && code != 255 => Ok((code, out.stdout_text())),
             _ => Err(out.failure()),
         }
     }

@@ -806,7 +806,7 @@ a running instance. See [[merge-queue]] for the whole flow.
 Most list-shaped reads accept `--json` and emit exactly one compact JSON
 document on stdout with no ANSI: `wt list`, `repo list`, `repo recent`,
 `repo provenance`,
-`env list`, `host list`, `host discover`, `ci runs`, `share list`,
+`env list`, `host list`, `host status`, `host discover`, `ci runs`, `share list`,
 `forward list`, `merge list`, `session list`, `pair list`, `map`, and
 `wt new --json`, and `autopilot status`. Treat those shapes as a stable API.
 `autopilot status --json` returns `{enabled, repo, capability_hold, runs}`;

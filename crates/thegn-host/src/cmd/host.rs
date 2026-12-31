@@ -62,14 +62,21 @@ pub enum Action {
     /// Park the host out of every placement lane (existing sandboxes run to
     /// completion; `rm` finalizes once the last tenant releases).
     Drain { name: String },
-    /// List `[host.*]` hosts with reach, state, runtime, and probe age.
+    /// List `[host.*]` hosts with reach, state, runtime, probe age, and since
+    /// when an SSH host has been unreachable.
     List {
         /// Emit one JSON array instead of the human table.
         #[arg(long)]
         json: bool,
     },
-    /// Full status for one host: state, runtime, inventory, recent events.
-    Status { name: String },
+    /// Full status for one host: state, reachability, runtime, inventory,
+    /// recent events.
+    Status {
+        name: String,
+        /// Emit one JSON object instead of text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Drive the host to Ready (resumes a failed/partial provision).
     Provision {
         name: String,
@@ -141,7 +148,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::Rm { name, force } => rm(cfg, &name, force),
         Action::Drain { name } => drain(cfg, &name),
         Action::List { json } => list(cfg, json),
-        Action::Status { name } => status(cfg, &name),
+        Action::Status { name, json } => status(cfg, &name, json),
         Action::Provision { name, yes } => provision(cfg, &name, yes),
         Action::Probe { name } => {
             // A probe is a provision drive whose fast path is disarmed by
@@ -437,12 +444,52 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         outln!("no [host.*] hosts defined");
         return Ok(());
     }
-    let t = now();
-    let mut rows_out = Vec::new();
+    let rows = host_rows(&db, &cfg, now())?;
+    if json {
+        return super::emit_json(&rows);
+    }
+    for row in &rows {
+        outln!("{}", row.line());
+    }
+    Ok(())
+}
+
+/// One `[host.*]` host in `host list`; serialized as is for `--json`.
+#[derive(serde::Serialize)]
+struct HostRow {
+    name: String,
+    reach: &'static str,
+    state: String,
+    runtime: String,
+    probed: String,
+    #[serde(flatten)]
+    health: HostHealth,
+}
+
+impl HostRow {
+    fn line(&self) -> String {
+        let mut line = format!(
+            "{:<20} {:<6} {:<22} {:<16} probed {}",
+            self.name, self.reach, self.state, self.runtime, self.probed
+        );
+        if let Some(down) = self.health.unreachable() {
+            line.push_str(" · ");
+            line.push_str(&down);
+        }
+        line
+    }
+}
+
+fn host_rows(db: &Db, cfg: &Config, t: i64) -> Result<Vec<HostRow>> {
+    let mut rows = Vec::new();
     for (name, hc) in &cfg.host {
-        let row = match cfg.host_binding(name) {
-            Some(b) => recorded_state(name, db.host_get(&b.id))?,
-            None => None,
+        let binding = cfg.host_binding(name);
+        let (row, health) = match &binding {
+            Some(b) => (
+                recorded_state(name, db.host_get(&b.id))?,
+                HostHealth::load(db, name, b)?,
+            ),
+            None => (None, HostHealth::default()),
         };
         let (state, runtime, probed) = match &row {
             Some(r) => (
@@ -456,33 +503,90 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
             ),
             None => ("unprovisioned".into(), "-".into(), "never".into()),
         };
-        if json {
-            #[derive(serde::Serialize)]
-            struct HostJson<'a> {
-                name: &'a str,
-                reach: &'a str,
-                state: String,
-                runtime: String,
-                probed: String,
-            }
-            rows_out.push(serde_json::json!(HostJson {
-                name,
-                reach: hc.reach.as_str(),
-                state,
-                runtime,
-                probed,
-            }));
-            continue;
+        rows.push(HostRow {
+            name: name.clone(),
+            reach: hc.reach.as_str(),
+            state,
+            runtime,
+            probed,
+            health,
+        });
+    }
+    Ok(rows)
+}
+
+/// What the background sampler last learned about an SSH host's reachability.
+/// All `None` for a host it does not probe: another reach, or one no
+/// `placement = "ssh"` env uses.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+struct HostHealth {
+    /// Set after two failed probes in a row (unix ms).
+    unreachable_since_ms: Option<i64>,
+    last_seen_ms: Option<i64>,
+    first_failure_ms: Option<i64>,
+    last_failure_ms: Option<i64>,
+    last_error: Option<String>,
+}
+
+impl HostHealth {
+    fn load(db: &Db, name: &str, binding: &thegn_core::host_config::HostBinding) -> Result<Self> {
+        let thegn_core::host::Reach::Ssh(ssh) = &binding.reach else {
+            return Ok(Self::default());
+        };
+        let key = crate::remote_health_sampler::ssh_host_key(ssh);
+        let host = recorded_state(name, db.host_liveness(&key))?;
+        Ok(Self {
+            unreachable_since_ms: host.unreachable_since_ms(),
+            last_seen_ms: host.last_seen_ms,
+            first_failure_ms: host.first_failure_ms,
+            last_failure_ms: host.last_failure_ms,
+            last_error: host.last_error,
+        })
+    }
+
+    fn last_seen(&self) -> String {
+        format!(
+            "last seen {}",
+            self.last_seen_ms.map_or_else(|| "never".into(), clock)
+        )
+    }
+
+    /// `unreachable since <time>, last seen <time>`. Never "asleep" or "down":
+    /// they cannot be told apart from here.
+    fn unreachable(&self) -> Option<String> {
+        let since = clock(self.unreachable_since_ms?);
+        Some(format!("unreachable since {since}, {}", self.last_seen()))
+    }
+
+    /// The `host status` lines; none for a host never sampled.
+    fn status_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if *self == Self::default() {
+            return lines;
         }
-        outln!(
-            "{name:<20} {:<6} {state:<22} {runtime:<16} probed {probed}",
-            hc.reach.as_str()
-        );
+        let summary = self.unreachable().unwrap_or_else(|| self.last_seen());
+        lines.push(format!("health    {summary}"));
+        if let Some(error) = &self.last_error {
+            let at = self
+                .first_failure_ms
+                .map(|at| format!(" (first failure {})", clock(at)))
+                .unwrap_or_default();
+            lines.push(format!("          last error: {error}{at}"));
+        }
+        lines
     }
-    if json {
-        return super::emit_json(&rows_out);
-    }
-    Ok(())
+}
+
+/// A local wall-clock time.
+fn clock(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map_or_else(
+        || "unknown".into(),
+        |at| {
+            at.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        },
+    )
 }
 
 /// A host's recorded state for `host list`. A failed read (a locked or corrupt
@@ -492,22 +596,82 @@ fn recorded_state<T>(name: &str, got: Result<T>) -> Result<T> {
     got.with_context(|| format!("could not read host {name}'s recorded state"))
 }
 
-fn status(cfg: &Config, name: &str) -> Result<()> {
+fn status(cfg: &Config, name: &str, json: bool) -> Result<()> {
     let binding = binding_for(cfg, name)?;
     let db = Db::open()?;
-    let t = now();
-    outln!("host      {name} ({})", binding.id);
-    outln!("reach     {}", binding.reach.kind());
-    outln!("image     {}", binding.image);
+    if json {
+        return super::emit_json(&status_json(&db, name, &binding)?);
+    }
+    for line in status_lines(&db, name, &binding, now())? {
+        outln!("{line}");
+    }
+    Ok(())
+}
+
+/// `host status --json`: one object; times are unix seconds except `*_ms`.
+fn status_json(
+    db: &Db,
+    name: &str,
+    binding: &thegn_core::host_config::HostBinding,
+) -> Result<serde_json::Value> {
+    let row = db.host_get(&binding.id)?;
+    let caps = row.as_ref().and_then(|r| r.caps.as_ref());
+    let mut out = serde_json::json!({
+        "name": name,
+        "id": binding.id.to_string(),
+        "reach": binding.reach.kind(),
+        "image": binding.image.to_string(),
+        "state": row.as_ref().map_or_else(|| "unprovisioned".into(), |r| state_label(&r.state)),
+        "error": row.as_ref().and_then(|r| match &r.state {
+            HostState::Failed(f) => Some(failure_reason(f)),
+            _ => None,
+        }),
+        "runtime": caps
+            .and_then(|c| c.runtime.as_ref())
+            .map(|r| format!("{} {}", r.kind.as_str(), r.version)),
+        "last_probe": row.as_ref().and_then(|r| r.last_probe),
+        "install_consent": row.as_ref().and_then(|r| r.install_consent),
+        "inventory": db.host_inventory(&binding.id)?.iter().map(|e| serde_json::json!({
+            "kind": e.key.kind.as_str(),
+            "digest": e.key.digest.short(),
+            "arch": e.key.arch.to_string(),
+            "ref": e.ref_name,
+            "verified_at": e.verified_at.or(Some(e.present_at)),
+        })).collect::<Vec<_>>(),
+        "events": db.host_events_recent(&binding.id, 8)?.into_iter().map(|(at, step, detail)| {
+            serde_json::json!({ "at": at, "step": step, "detail": detail })
+        }).collect::<Vec<_>>(),
+    });
+    if let (Some(out), serde_json::Value::Object(health)) = (
+        out.as_object_mut(),
+        serde_json::to_value(HostHealth::load(db, name, binding)?)?,
+    ) {
+        out.extend(health);
+    }
+    Ok(out)
+}
+
+fn status_lines(
+    db: &Db,
+    name: &str,
+    binding: &thegn_core::host_config::HostBinding,
+    t: i64,
+) -> Result<Vec<String>> {
+    let mut out = vec![
+        format!("host      {name} ({})", binding.id),
+        format!("reach     {}", binding.reach.kind()),
+        format!("image     {}", binding.image),
+    ];
+    out.extend(HostHealth::load(db, name, binding)?.status_lines());
     match db.host_get(&binding.id)? {
-        None => outln!("state     unprovisioned"),
+        None => out.push("state     unprovisioned".into()),
         Some(row) => {
-            outln!("state     {}", state_label(&row.state));
+            out.push(format!("state     {}", state_label(&row.state)));
             if let HostState::Failed(f) = &row.state {
-                outln!("error     {}", failure_reason(f));
+                out.push(format!("error     {}", failure_reason(f)));
             }
             if let Some(caps) = &row.caps {
-                outln!(
+                out.push(format!(
                     "probed    {} · {} {} · egress {:?}{}",
                     age(t, row.last_probe),
                     caps.os,
@@ -517,28 +681,31 @@ fn status(cfg: &Config, name: &str) -> Result<()> {
                         .as_ref()
                         .map(|r| format!(" · {} {}", r.kind.as_str(), r.version))
                         .unwrap_or_default(),
-                );
+                ));
             }
             if let Some(c) = row.install_consent {
-                outln!("consent   {}", if c { "granted" } else { "declined" });
+                out.push(format!(
+                    "consent   {}",
+                    if c { "granted" } else { "declined" }
+                ));
             }
             let inv = db.host_inventory(&binding.id)?;
             for e in &inv {
-                outln!(
+                out.push(format!(
                     "inventory {} {} {} ({}) verified {}",
                     e.key.kind.as_str(),
                     e.key.digest.short(),
                     e.key.arch,
                     e.ref_name,
                     age(t, e.verified_at.or(Some(e.present_at))),
-                );
+                ));
             }
             for (at, step, detail) in db.host_events_recent(&binding.id, 8)? {
-                outln!("event     [{}] {step}: {detail}", age(t, Some(at)));
+                out.push(format!("event     [{}] {step}: {detail}", age(t, Some(at))));
             }
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 // Interactive prompt + in-place progress line: a real TTY interaction, the
@@ -1164,6 +1331,59 @@ mod tests {
             result.is_err(),
             "host list must fail when its state DB is unreadable"
         );
+    }
+
+    #[test]
+    fn list_and_status_show_since_when_a_host_is_unreachable() {
+        const SEEN: i64 = 1_800_000_000_000;
+        let mut cfg = Config::default();
+        let (_, ssh) = thegn_core::host_config::parse_host_target("me@build-host-1", None).unwrap();
+        cfg.host.insert("box".into(), ssh);
+        let binding = binding_for(&cfg, "box").unwrap();
+        let thegn_core::host::Reach::Ssh(placement) = &binding.reach else {
+            panic!("an ssh reach");
+        };
+        let key = crate::remote_health_sampler::ssh_host_key(placement);
+        let db = Db::open_memory().unwrap();
+        let text = || {
+            (
+                host_rows(&db, &cfg, 0).unwrap()[0].line(),
+                status_lines(&db, "box", &binding, 0).unwrap().join("\n"),
+            )
+        };
+        let (list, status) = text();
+        assert!(!list.contains("seen") && !status.contains("health"));
+
+        let mut host = thegn_core::remote_health::HostLiveness::default();
+        host.record_answer(None, SEEN);
+        host.record_failure("timed out", SEEN + 300_000);
+        db.put_host_liveness(&key, &host).unwrap();
+        let (list, status) = text();
+        assert!(!list.contains("unreachable") && !status.contains("unreachable"));
+        assert!(status.contains(&format!("last seen {}", clock(SEEN))));
+
+        host.record_failure("no route", SEEN + 600_000);
+        db.put_host_liveness(&key, &host).unwrap();
+        let (list, status) = text();
+        let down = format!(
+            "unreachable since {}, last seen {}",
+            clock(SEEN + 300_000),
+            clock(SEEN)
+        );
+        assert!(list.ends_with(&down), "{list}");
+        assert!(status.contains(&down), "{status}");
+        assert!(status.contains("last error: no route"), "{status}");
+
+        let rows = serde_json::to_value(host_rows(&db, &cfg, 0).unwrap()).unwrap();
+        for json in [&rows[0], &status_json(&db, "box", &binding).unwrap()] {
+            assert_eq!(json["name"], "box");
+            assert_eq!(json["state"], "unprovisioned");
+            assert_eq!(json["unreachable_since_ms"], SEEN + 300_000);
+            assert_eq!(json["first_failure_ms"], SEEN + 300_000);
+            assert_eq!(json["last_failure_ms"], SEEN + 600_000);
+            assert_eq!(json["last_seen_ms"], SEEN);
+            assert_eq!(json["last_error"], "no route");
+        }
     }
 
     #[test]

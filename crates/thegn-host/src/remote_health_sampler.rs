@@ -10,7 +10,8 @@
 //!
 //! The pass also probes the host of each `placement = "ssh"` env (once per
 //! distinct target) with the same script over ssh. No provider reports on such
-//! a host, so a probe that cannot reach it is the only "down" signal; its
+//! a host, so a probe that cannot reach it is the only "down" signal: two in a
+//! row raise one "unreachable" event, and the next answer one recovery. Its
 //! events belong to the host, not to one worktree.
 //!
 //! Each reading is compared with the stored previous one
@@ -175,7 +176,7 @@ impl Target {
     fn key(&self) -> String {
         match self.kind {
             TargetKind::Sandbox { .. } => remote_health::sandbox_key(&self.env, &self.id),
-            TargetKind::SshHost => format!("ssh://{}", self.id),
+            TargetKind::SshHost => ssh_key(&self.id),
         }
     }
 
@@ -187,6 +188,21 @@ impl Target {
             TargetKind::SshHost => format!("ssh host {}", self.env),
         }
     }
+}
+
+/// The stored-state key of the SSH host with this `Target::id`.
+fn ssh_key(id: &str) -> String {
+    format!("ssh://{id}")
+}
+
+/// An SSH host's `Target::id`: its resolved connection.
+fn ssh_id(ssh: &thegn_core::remote::SshTarget) -> String {
+    format!("{}:{}#{}", ssh.host, ssh.port, ssh.connection_id())
+}
+
+/// The key the sampler keeps the host at `ssh` under.
+pub(crate) fn ssh_host_key(ssh: &thegn_core::placement::SshPlacement) -> String {
+    ssh_key(&ssh_id(&crate::ssh_seed::ssh_target(ssh)))
 }
 
 /// The probe's output as a sample, or why it is not one.
@@ -231,26 +247,62 @@ fn store_sample(
             .map(|created| u64::try_from(now_ms.saturating_sub(created) / 1000).unwrap_or(0)),
         max_lifetime_secs: target.max_lifetime_secs,
     };
-    let events: Vec<HealthEvent> = remote_health::classify(prev.as_ref(), cur)
+    let mut events: Vec<HealthEvent> = remote_health::classify(prev.as_ref(), cur)
         .into_iter()
         .map(|event| remote_health::refine(event, &facts))
         .collect();
+    if target.kind == TargetKind::SshHost {
+        let mut host = db.host_liveness(&key)?;
+        events.extend(host.record_answer(None, now_ms));
+        db.put_host_liveness(&key, &host)?;
+    }
     let mut stored = cur.clone();
     stored.carry_disk_pressure(prev.as_ref());
     db.put_remote_health(&key, now_ms, &stored, target.state.as_deref())?;
-    let what = target.noun();
     for event in &events {
-        let kind = remote_health::event_kind(event);
-        let detail = serde_json::to_string(event)?;
-        db.add_remote_event(&key, now_ms, kind, &detail)?;
-        db.put_notification_once(
-            NotificationKind::ResourceAlert.as_str(),
-            &format!("remote:{key}:{kind}:{now_ms}"),
-            &remote_health::warning(&what, event),
-            &target.worktree,
-        )?;
+        raise(db, target, event, now_ms)?;
     }
     Ok(events)
+}
+
+/// Journal and notify one event; the caller holds the transaction.
+fn raise(db: &Db, target: &Target, event: &HealthEvent, now_ms: i64) -> Result<()> {
+    let key = target.key();
+    let kind = remote_health::event_kind(event);
+    let detail = serde_json::to_string(event)?;
+    db.add_remote_event(&key, now_ms, kind, &detail)?;
+    db.put_notification_once(
+        NotificationKind::ResourceAlert.as_str(),
+        &format!("remote:{key}:{kind}:{now_ms}"),
+        &remote_health::warning(&target.noun(), event),
+        &target.worktree,
+    )?;
+    Ok(())
+}
+
+/// Record that a probe of an SSH host gave no sample. `answered` tells a host
+/// that ran something from one ssh could not reach. Returns the event raised.
+fn record_probe_failure(
+    db: &Db,
+    target: &Target,
+    answered: bool,
+    reason: &str,
+    now_ms: i64,
+) -> Result<Option<HealthEvent>> {
+    db.transaction_immediate(|db| {
+        let key = target.key();
+        let mut host = db.host_liveness(&key)?;
+        let event = if answered {
+            host.record_answer(Some(reason), now_ms)
+        } else {
+            host.record_failure(reason, now_ms)
+        };
+        db.put_host_liveness(&key, &host)?;
+        if let Some(event) = &event {
+            raise(db, target, event, now_ms)?;
+        }
+        Ok(event)
+    })
 }
 
 /// Raise the once-per-lifetime "under an hour left" notification. The source
@@ -344,9 +396,22 @@ pub(crate) fn visit(
     if let Err(error) = raise_lifetime(db, target, now_ms) {
         tracing::debug!(target: "thegn::fleet", error = %format!("{error:#}"), "lifetime notification failed");
     }
-    match sample_from(prober.probe(target)) {
+    let ran = prober.probe(target);
+    let answered = ran.is_ok();
+    match sample_from(ran) {
         Err(reason) => {
             schedule.failed(&key, now_ms);
+            if target.kind == TargetKind::SshHost {
+                match record_probe_failure(db, target, answered, &reason, now_ms) {
+                    Ok(Some(event)) => {
+                        tracing::info!(target: "thegn::fleet", sandbox = %key, event = remote_health::event_kind(&event), "ssh host reachability changed");
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(target: "thegn::fleet", sandbox = %key, error = %format!("{error:#}"), "ssh host reachability not recorded");
+                    }
+                }
+            }
             if !target.worktree.is_empty() {
                 remote_health::global().record_error(&target.worktree, reason.clone(), now_ms);
             }
@@ -477,7 +542,7 @@ fn ssh_targets(cfg: &Config) -> Vec<(Target, SshSelectedRunner)> {
         let target = Target {
             kind: TargetKind::SshHost,
             env: env.clone(),
-            id: format!("{}:{}#{}", ssh.host, ssh.port, ssh.connection_id()),
+            id: ssh_id(&ssh),
             // No provider can report it asleep, and a probe bills nothing: it
             // is always worth trying.
             state: Some("running".into()),
@@ -854,6 +919,93 @@ mod tests {
         let (routed, _) = ssh_targets(&cfg).remove(0);
         assert_ne!(routed.key(), first.key());
         assert_eq!(raised(&routed, 91, 2), 1);
+    }
+
+    #[test]
+    fn an_unreachable_host_and_its_recovery_are_each_raised_once() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.env.insert("builder-a".into(), ssh_env("build-host-1"));
+        let (host, _runner) = ssh_targets(&cfg).remove(0);
+        // Every visit starts with no in-memory state, as after a restart.
+        let step = |n: i64, output: Result<(i32, String)>| {
+            let fake = Fake::new(vec![output]);
+            let now = NOW + n * 300_000;
+            visit(&db, &fake, &mut Schedule::default(), &host, true, now);
+            let mut kinds: Vec<String> = db
+                .remote_events(&host.key(), now, 10)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.kind)
+                .collect();
+            kinds.reverse();
+            assert_eq!(db.get_unread_notifications().unwrap().len(), kinds.len());
+            kinds
+        };
+        let down = || Err(anyhow::anyhow!("exit status 255: no route to host"));
+        let none: [&str; 0] = [];
+
+        assert_eq!(step(0, disk_probe(10)), none);
+        assert_eq!(step(1, down()), none, "one failure raises nothing");
+        assert_eq!(step(2, down()), ["host_unreachable"]);
+        let stored = db.host_liveness(&host.key()).unwrap();
+        assert_eq!(stored.last_seen_ms, Some(NOW));
+        assert_eq!(stored.unreachable_since_ms(), Some(NOW + 300_000));
+        assert!(stored.last_error.unwrap().contains("no route to host"));
+        assert_eq!(step(3, down()), ["host_unreachable"], "more raise none");
+        assert_eq!(step(4, down()), ["host_unreachable"]);
+
+        let both = ["host_unreachable", "host_recovered"];
+        assert_eq!(step(5, disk_probe(10)), both);
+        assert_eq!(step(6, disk_probe(10)), both, "recovery is raised once");
+        let messages: Vec<String> = db
+            .get_unread_notifications()
+            .unwrap()
+            .into_iter()
+            .map(|n| n.message)
+            .collect();
+        for want in [
+            "ssh host builder-a is unreachable: the health probe could not run: \
+             exit status 255: no route to host",
+            "ssh host builder-a is reachable again after 20m",
+        ] {
+            assert!(messages.iter().any(|m| m == want), "{messages:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_answers_without_a_sample_is_not_unreachable() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.env.insert("builder-a".into(), ssh_env("build-host-1"));
+        let (host, _runner) = ssh_targets(&cfg).remove(0);
+        for n in 0..3 {
+            let fake = Fake::new(vec![Ok((127, String::new()))]);
+            let now = NOW + n * 300_000;
+            visit(&db, &fake, &mut Schedule::default(), &host, true, now);
+        }
+        assert!(db.get_unread_notifications().unwrap().is_empty());
+        let stored = db.host_liveness(&host.key()).unwrap();
+        assert_eq!(stored.last_seen_ms, Some(NOW + 600_000));
+        assert_eq!(
+            stored.last_error.as_deref(),
+            Some("the health probe exited 127")
+        );
+    }
+
+    #[test]
+    fn an_added_hosts_binding_names_the_key_its_env_is_sampled_under() {
+        let (_, mut added) =
+            thegn_core::host_config::parse_host_target("me@build-host-1:2222", None).unwrap();
+        added.ssh.jump_host = "example-host".into();
+        let mut cfg = Config::default();
+        thegn_core::host_config::merge_host_defs(&mut cfg, &[("box".into(), added)]);
+        let (target, _) = ssh_targets(&cfg).remove(0);
+        let binding = cfg.host_binding("box").unwrap();
+        let thegn_core::host::Reach::Ssh(ssh) = &binding.reach else {
+            panic!("an ssh reach");
+        };
+        assert_eq!(ssh_host_key(ssh), target.key());
     }
 
     #[test]

@@ -625,9 +625,14 @@ while idle`, or `it reached its maximum lifetime`), a new kernel OOM kill
   5-minute cadence, on the host of each `placement = "ssh"` env; envs that share
   one host are probed once. Restarts, OOM kills and a filling disk raise the
   same notifications, naming the env (`ssh host builder-a disk is 91% full (9.2
-GB free)`). A host that cannot be reached is skipped until the next pass, and
-  the login must work without a prompt. The probe opens its own ssh connection
-  and never forwards your ssh agent, even when the env does.
+GB free)`). A host that cannot be reached is tried again on the next pass. Two
+  failed passes in a row raise one notification that it is unreachable, and its
+  first answer after that raises one that it is back. In between, `host list`
+  and `host status` show since when it has been unreachable and when it was last
+  seen. It may be off, asleep or cut off, which look the same from here. Only a
+  `[host.<name>]` that an ssh env uses with the same connection settings is
+  sampled. The login must work without a prompt. The probe opens its own ssh
+  connection and never forwards your ssh agent, even when the env does.
 - **Where health shows.** A remote worktree row in the sidebar carries a
   health dot (green `ok`, amber `warn`, faint `unknown`) and, when there is
   one, the warning text. The fleet popup adds `mem`, `up` and `life` columns

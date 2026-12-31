@@ -364,6 +364,105 @@ pub enum HealthEvent {
         percent: u64,
         avail_bytes: Option<u64>,
     },
+    /// An SSH host failed [`UNREACHABLE_AFTER`] probes in a row. It may be
+    /// down, asleep or cut off; those look the same from here.
+    HostUnreachable {
+        /// When the first of those probes failed (unix ms).
+        since_ms: i64,
+        last_seen_ms: Option<i64>,
+        error: String,
+    },
+    /// A host reported unreachable answered again.
+    HostRecovered {
+        /// When it stopped answering (unix ms).
+        since_ms: i64,
+        /// Seconds from `since_ms` to the answer.
+        down_secs: u64,
+    },
+}
+
+/// Probes in a row that must fail before a host is reported unreachable.
+pub const UNREACHABLE_AFTER: u32 = 2;
+
+/// A failure this soon after the last counted one is the same outage seen by
+/// another thegn process, not a second probe in a row.
+pub const FAILURE_GAP_MS: i64 = 60_000;
+
+/// Longest stored probe error, characters.
+const MAX_ERROR_CHARS: usize = 200;
+
+/// Whether an SSH host answers, kept across probes and thegn restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostLiveness {
+    /// When the host last answered (unix ms).
+    pub last_seen_ms: Option<i64>,
+    /// When the current run of failures began; `None` while it answers.
+    pub first_failure_ms: Option<i64>,
+    /// When the newest counted failure happened; `None` while it answers.
+    pub last_failure_ms: Option<i64>,
+    /// Why the newest probe failed; `None` after a good one.
+    pub last_error: Option<String>,
+    /// Counted failures in a row.
+    pub failures: u32,
+}
+
+impl HostLiveness {
+    /// When the host became unreachable; `None` until
+    /// [`UNREACHABLE_AFTER`] probes in a row have failed.
+    pub fn unreachable_since_ms(&self) -> Option<i64> {
+        self.first_failure_ms
+            .filter(|_| self.failures >= UNREACHABLE_AFTER)
+    }
+
+    /// The host did not answer. Returns the event on the failure that makes it
+    /// unreachable, and only on that one.
+    pub fn record_failure(&mut self, error: &str, now_ms: i64) -> Option<HealthEvent> {
+        if self
+            .last_failure_ms
+            .is_some_and(|last| now_ms.abs_diff(last) < FAILURE_GAP_MS.unsigned_abs())
+        {
+            return None;
+        }
+        let since_ms = *self.first_failure_ms.get_or_insert(now_ms);
+        let error = clean_error(error);
+        self.last_failure_ms = Some(now_ms);
+        self.last_error = Some(error.clone());
+        self.failures = self.failures.saturating_add(1);
+        (self.failures == UNREACHABLE_AFTER).then_some(HealthEvent::HostUnreachable {
+            since_ms,
+            last_seen_ms: self.last_seen_ms,
+            error,
+        })
+    }
+
+    /// The host answered. `error` is set when its answer was not a usable
+    /// sample. Returns the recovery event if it had been unreachable.
+    pub fn record_answer(&mut self, error: Option<&str>, now_ms: i64) -> Option<HealthEvent> {
+        let event = self
+            .unreachable_since_ms()
+            .map(|since_ms| HealthEvent::HostRecovered {
+                since_ms,
+                down_secs: u64::try_from(now_ms.saturating_sub(since_ms) / 1000).unwrap_or(0),
+            });
+        *self = Self {
+            last_seen_ms: Some(now_ms),
+            last_error: error.map(clean_error),
+            ..Self::default()
+        };
+        event
+    }
+}
+
+/// One bounded line without control characters: ssh errors can quote the
+/// remote side, and they reach the terminal.
+fn clean_error(error: &str) -> String {
+    error
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .take(MAX_ERROR_CHARS)
+        .collect()
 }
 
 /// Compare the previous sample (if any) with the current one.
@@ -485,6 +584,11 @@ pub fn warning(what: &str, event: &HealthEvent) -> String {
             let free = avail_bytes.map_or_else(String::new, |b| format!(" ({} free)", gb(b)));
             format!("{what} disk is {percent}% full{free}")
         }
+        HealthEvent::HostUnreachable { error, .. } => format!("{what} is unreachable: {error}"),
+        HealthEvent::HostRecovered { down_secs, .. } => format!(
+            "{what} is reachable again after {}",
+            short_duration(*down_secs)
+        ),
     }
 }
 
@@ -553,12 +657,15 @@ pub fn lifetime_warning(what: &str, left_secs: i64) -> Option<String> {
     }
 }
 
-/// The journal `kind` of an event (`restart` / `oom_kill` / `disk_pressure`).
+/// The journal `kind` of an event (`restart` / `oom_kill` / `disk_pressure` /
+/// `host_unreachable` / `host_recovered`).
 pub fn event_kind(event: &HealthEvent) -> &'static str {
     match event {
         HealthEvent::Restarted { .. } => "restart",
         HealthEvent::OomKilled { .. } => "oom_kill",
         HealthEvent::DiskPressure { .. } => "disk_pressure",
+        HealthEvent::HostUnreachable { .. } => "host_unreachable",
+        HealthEvent::HostRecovered { .. } => "host_recovered",
     }
 }
 
@@ -802,6 +909,47 @@ fn parse_kib(cell: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_is_unreachable_after_two_failures_in_a_row() {
+        let step = 300_000;
+        let mut host = HostLiveness::default();
+        assert_eq!(host.record_answer(None, 0), None);
+        assert_eq!(host.record_failure("timed out", step), None);
+        assert_eq!(host.unreachable_since_ms(), None);
+        // Another thegn process probing at the same moment is not a second one.
+        assert_eq!(host.record_failure("timed out", step + 1_000), None);
+        assert_eq!(host.failures, 1);
+        assert_eq!(
+            host.record_failure("no\nroute\u{1b}[31m", 2 * step),
+            Some(HealthEvent::HostUnreachable {
+                since_ms: step,
+                last_seen_ms: Some(0),
+                error: "no route[31m".into(),
+            })
+        );
+        assert_eq!(host.record_failure("timed out", 3 * step), None);
+        assert_eq!(host.unreachable_since_ms(), Some(step));
+
+        let back = host.record_answer(None, 4 * step).expect("a recovery");
+        assert_eq!(
+            warning("ssh host b", &back),
+            "ssh host b is reachable again after 15m"
+        );
+        assert_eq!(host.record_answer(None, 5 * step), None);
+        assert_eq!(
+            host,
+            HostLiveness {
+                last_seen_ms: Some(5 * step),
+                ..HostLiveness::default()
+            }
+        );
+        // An answer in between breaks the run.
+        assert_eq!(host.record_failure("x", 6 * step), None);
+        assert_eq!(host.record_answer(Some("no header"), 7 * step), None);
+        assert_eq!(host.last_error.as_deref(), Some("no header"));
+        assert_eq!(host.record_failure("x", 8 * step), None);
+    }
 
     const SAMPLE: &str = "thegn-health v1
 boot_id 6c1d2a9e-0000-4000-8000-000000000001

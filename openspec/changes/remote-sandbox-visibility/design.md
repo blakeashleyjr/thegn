@@ -58,8 +58,8 @@ restart)`).
 
 A `remote_events` table in the state DB: `(sandbox_key, at_ms, kind, detail
 JSON)`, kinds `provision_step` (name, duration, exit), `exec_open`,
-`exec_close`, `exec_drop`, `restart`, `oom_kill`, `disk_pressure`, `checkpoint`, `env_up`,
-`env_down`, `pull`. Bounded to 500 rows per sandbox and 30 days; written from
+`exec_close`, `exec_drop`, `restart`, `oom_kill`, `disk_pressure`,
+`host_unreachable`, `host_recovered`, `checkpoint`, `env_up`, `env_down`, `pull`. Bounded to 500 rows per sandbox and 30 days; written from
 the existing provision step stream, the exec session drivers and the sampler.
 Schema bump and migration land with the slice that adds the table.
 
@@ -74,6 +74,10 @@ Schema bump and migration land with the slice that adds the table.
   resolved connection (host, port and route settings), not the env name. The
   probe opens its own connection with agent forwarding off, never a shared
   master.
+- Host reachability: a `HostLiveness` record per SSH host key (last seen, first
+  and last failure, last error, failures in a row), kept as JSON in `ui_state`
+  so no schema change is needed. Only an ssh transport failure (exit 255, a
+  timeout, or ssh not starting) counts as a failure to reach the host.
 - Raising an event: the sample, its journal rows and its notifications are one
   transaction, so a failed write is retried by the next sample.
 - Concurrency: one probe in flight per provider account (shares the provider

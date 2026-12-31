@@ -41,6 +41,9 @@
       between samples), lifetime expiry, provider recycle.
 - [x] 3.5 SSH hosts are sampled, a filling disk raises one alert per crossing,
       and doctor flags a builder below its disk floor (THE-4668).
+- [x] 3.6 Two failed probes in a row raise one "host unreachable" event, the
+      next answer one recovery; `host list` and `host status` show since when
+      (THE-5415).
 
 ## 4. Sidebar
 

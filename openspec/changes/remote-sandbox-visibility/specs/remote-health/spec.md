@@ -162,6 +162,40 @@ a shared ssh master.
   connection is added
 - **THEN** no second alert is raised
 
+### Requirement: An unreachable SSH host is reported once
+
+For each sampled SSH host, thegn SHALL store when it last answered, when its
+current run of failed probes began, and the last error. When two probes in a row
+cannot reach the host, thegn SHALL raise one `resource_alert` notification and
+one `host_unreachable` journal row, and MUST NOT raise another until the host has
+answered; the first answer after that SHALL raise one notification and one
+`host_recovered` row. This state SHALL survive a thegn restart. A failure within
+one minute of the last counted one is the same outage seen by another thegn
+process and MUST NOT count again. A host that answers but gives no usable sample
+counts as reached. Text SHALL say "unreachable", never "asleep": the two cannot
+be told apart from the client.
+
+`thegn host list` and `thegn host status` SHALL show `unreachable since <time>,
+last seen <time>` for such a host, and their `--json` output SHALL carry
+`unreachable_since_ms`, `last_seen_ms`, `first_failure_ms`, `last_failure_ms` and
+`last_error`, null where nothing is known.
+
+#### Scenario: One failed probe
+
+- **WHEN** one probe of a host fails and the next succeeds
+- **THEN** no event is raised
+
+#### Scenario: An outage and its end
+
+- **WHEN** four probes in a row cannot reach a host and the next two succeed
+- **THEN** one unreachable event is raised, at the second failure, and one
+  recovery event, at the first success
+
+#### Scenario: The host answers without a sample
+
+- **WHEN** ssh reaches a host three times but the probe exits 127 there
+- **THEN** no unreachable event is raised, and the error is stored
+
 ### Requirement: A filling disk is raised once per crossing
 
 Disk use SHALL be the capacity `df` reports, which excludes reserved blocks.

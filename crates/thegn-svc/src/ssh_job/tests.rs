@@ -581,8 +581,16 @@ fn the_health_probe_runs_over_the_runners_ssh() {
     let sample = thegn_core::remote_health::parse_probe(&output).expect("a probe reply");
     assert!(sample.disk_percent().is_some(), "{output}");
 
-    let down = rig.runner().with_programs("false", "git");
-    assert!(down.health_probe(Duration::from_secs(20)).is_err());
+    // A host that answers but cannot run the probe is not a host that is down.
+    let probe_with = |code: u32| {
+        let ssh = rig._dir.path().join(format!("ssh-exit-{code}"));
+        write_exec(&ssh, &format!("#!/bin/sh\nexit {code}\n"));
+        rig.runner()
+            .with_programs(ssh.display().to_string(), "git")
+            .health_probe(Duration::from_secs(20))
+    };
+    assert_eq!(probe_with(127).expect("the host answered").0, 127);
+    assert!(probe_with(255).is_err());
 }
 
 #[test]
