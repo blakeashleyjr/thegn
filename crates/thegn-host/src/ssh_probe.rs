@@ -5,6 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use thegn_core::placement::{Placement, SshPlacement, TransportKind};
+use thegn_core::remote::REMOTE_PATH_PRELUDE;
 use thegn_proc::{Limits, Stream};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -290,7 +291,7 @@ fn parse_flag(value: &str) -> Option<bool> {
 
 fn remote_script() -> String {
     format!(
-        "if command -v dtach >/dev/null 2>&1; then D=1; else D=0; fi; \
+        "{REMOTE_PATH_PRELUDE}if command -v dtach >/dev/null 2>&1; then D=1; else D=0; fi; \
          if command -v mosh-server >/dev/null 2>&1; then M=1; else M=0; fi; \
          printf '{PROBE_MARKER} DTACH=%s MOSH=%s\\n' \"$D\" \"$M\""
     )
@@ -538,6 +539,58 @@ mod tests {
         assert!(status.reachable);
         assert!(status.dtach.is_some());
         assert!(status.mosh_server.is_some());
+    }
+
+    #[test]
+    fn probe_script_starts_with_the_shared_path_prelude() {
+        let script = remote_script();
+        let body = script
+            .strip_prefix(REMOTE_PATH_PRELUDE)
+            .expect("shared PATH prelude first");
+        assert!(body.starts_with("if command -v dtach "), "{body}");
+        assert!(!body.contains("PATH="), "{body}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "probe fixture executes the bounded remote shell locally"
+    )]
+    fn probe_finds_tools_after_a_login_profile_resets_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().expect("temp home");
+        let bin = home.path().join(".cargo/bin");
+        std::fs::create_dir_all(&bin).expect("prelude directory");
+        for tool in ["dtach", "mosh-server"] {
+            let path = bin.join(tool);
+            std::fs::write(&path, "#!/bin/sh\n").expect("fake tool");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable fake tool");
+        }
+        // The SSH wrapper sets the prelude too, but the probe's login shell reads
+        // the profile after that.
+        std::fs::write(
+            home.path().join(".profile"),
+            "PATH=/usr/bin:/bin; export PATH\n",
+        )
+        .expect("login profile");
+        let status = probe_with(&ssh(), None, |argv, _| {
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(argv.last()?)
+                .env("HOME", home.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .ok()?;
+            Some((
+                SshProbeResult::Reachable,
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ))
+        });
+        assert_eq!(status.dtach, Some(true));
+        assert_eq!(status.mosh_server, Some(true));
     }
 
     #[test]

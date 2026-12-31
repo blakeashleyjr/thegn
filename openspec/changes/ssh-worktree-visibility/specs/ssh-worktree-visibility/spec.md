@@ -14,6 +14,8 @@ render loop.
 - **WHEN** `env status` selects an SSH environment
 - **THEN** it reports host, reachability, remote worktree path, dtach and
   mosh-server availability from one bounded SSH probe
+- **AND** the probe looks for both tools on the shared remote PATH that pane
+  launch uses, so a tool in a Homebrew directory is reported available
 
 #### Scenario: SSH fleet rows
 
