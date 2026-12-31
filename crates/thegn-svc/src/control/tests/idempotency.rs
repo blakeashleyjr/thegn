@@ -1027,3 +1027,49 @@ async fn a_keyed_lead_scope_refusal_is_logged_with_its_text() {
     }
     assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }
+
+/// The generic client's path end to end: `build_call` plus a real connection to
+/// the real router over the fake API, on both HTTP transports.
+#[tokio::test]
+async fn two_raw_client_calls_with_one_key_create_once() {
+    use crate::control::client::{ControlAddr, ControlClient};
+
+    for origin in [false, true] {
+        let r = rig(false);
+        let token = token(&r, "admin");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = router(r.state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = ControlClient::new(if origin {
+            ControlAddr::HttpOrigin {
+                origin: format!("http://{addr}"),
+                token,
+            }
+        } else {
+            ControlAddr::Tcp { addr, token }
+        });
+        let create = async |key: Option<&str>| {
+            let params = serde_json::json!({"branch": "feature-a", "repo": "/r"});
+            let (method, path, body) = crate::control::routes::build_call(
+                "worktrees.create",
+                params.as_object().unwrap().clone(),
+            )
+            .unwrap();
+            client
+                .call_raw_keyed(method, &path, body, key)
+                .await
+                .unwrap()
+        };
+
+        let key = Some("AbCdEfGhIjKlMnOpQrStUv");
+        let first = create(key).await;
+        let second = create(key).await;
+        assert_eq!(first, second, "origin={origin}");
+        assert_eq!(create_calls(&r), 1, "origin={origin}");
+        // Without a key the same call runs again.
+        create(None).await;
+        assert_eq!(create_calls(&r), 2, "origin={origin}");
+        server.abort();
+    }
+}

@@ -501,6 +501,46 @@ pub(super) fn durable_idempotency(capability: &str) -> bool {
     })
 }
 
+/// Check an `Idempotency-Key` for `capability` before anything is sent, with
+/// the rule of the store that will claim it: 16 to 64 characters for session
+/// input, 22 to 32 for every other keyed capability.
+///
+/// # Errors
+///
+/// Returns a user-facing message when the capability is unknown, when it is not
+/// keyed (the daemon would ignore the key, so a retry could run twice), or when
+/// the key is malformed.
+pub fn check_idempotency_key(capability: &str, key: &str) -> Result<(), String> {
+    use thegn_core::idempotency::{KEY_MAX_LEN, KEY_MIN_LEN, valid_key};
+    if thegn_core::capability::lookup(capability).is_none() {
+        return Err(format!(
+            "unknown capability {capability} — see `thegn api list`"
+        ));
+    }
+    if !idempotent_by_key(capability) {
+        return Err(format!(
+            "{capability} does not accept an idempotency key; nothing was sent"
+        ));
+    }
+    let (valid, min, max) = if durable_idempotency(capability) {
+        (valid_key(key), KEY_MIN_LEN, KEY_MAX_LEN)
+    } else {
+        (
+            super::idempotency::valid_key(key),
+            super::idempotency::INPUT_KEY_MIN_LEN,
+            super::idempotency::INPUT_KEY_MAX_LEN,
+        )
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid idempotency key for {capability}: use {min} to {max} characters \
+             from A-Z, a-z, 0-9, `_` and `-`; nothing was sent"
+        ))
+    }
+}
+
 /// [`idempotent_by_key`] by verb, for callers that have no capability name at
 /// hand.
 pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
@@ -972,6 +1012,28 @@ mod tests {
         assert!(durable_idempotency("worktrees.create"));
         // A read is in neither store.
         assert!(!durable_idempotency("git.status"));
+    }
+
+    #[test]
+    fn idempotency_keys_are_checked_with_the_rule_of_the_store_that_claims_them() {
+        let key = |len: usize| "k".repeat(len);
+        for (capability, min, max) in [("worktrees.create", 22, 32), ("sessions.input", 16, 64)] {
+            for (len, ok) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+                let checked = check_idempotency_key(capability, &key(len));
+                assert_eq!(checked.is_ok(), ok, "{capability} {len}: {checked:?}");
+            }
+            let error = check_idempotency_key(capability, &"k!".repeat(12)).unwrap_err();
+            assert!(error.contains(capability), "{error}");
+            assert!(error.contains(&format!("{min} to {max}")), "{error}");
+        }
+        // Reads and mutations with other retry semantics are refused by name.
+        for capability in ["worktrees.list", "agents.run"] {
+            let error = check_idempotency_key(capability, &key(22)).unwrap_err();
+            assert!(error.contains(capability), "{error}");
+            assert!(error.contains("does not accept"), "{error}");
+        }
+        let error = check_idempotency_key("nope.nope", &key(22)).unwrap_err();
+        assert!(error.contains("unknown capability nope.nope"), "{error}");
     }
 
     #[test]

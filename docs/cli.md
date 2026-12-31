@@ -81,10 +81,13 @@ macOS; absent from musl and the Linux release tarball). See [voice help](help/vo
 `thegn api coverage [--json]` prints the per-surface coverage ledger. Its JSON
 form also includes the current counts for the API dogfooding ratchets.
 `thegn api schema` prints the control wire schema.
-`thegn api call <cap> [--params '<json-object>']` calls a nonstreaming HTTP
+`thegn api call <cap> [--params '<json-object>'] [--idempotency-key KEY]` calls a nonstreaming HTTP
 capability over the control socket; `--params` is a JSON object and is optional
 when the capability takes no parameters. Streaming routes such as
 `sessions.attach` must use their streaming client instead.
+`--idempotency-key` makes a create safe to retry: when the outcome is unknown,
+repeat the exact call with the same key and it runs at most once. The flag is
+refused locally for a malformed key or a capability that is not keyed.
 
 `thegn autopilot status [--repo PATH] [--json]` shows read-only issue-autopilot
 run summaries for the selected repository (the current repository by default).

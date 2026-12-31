@@ -7061,10 +7061,15 @@ async fn relayed_peer_identity_is_the_client_endpoint_id() {
                 let (send, recv) = connection.open_bi().await.unwrap();
                 let (status, reply) = super::client::send_request(
                     tokio::io::join(recv, send),
-                    "POST",
-                    "/v1/pair",
-                    None,
-                    Some(serde_json::json!({ "code": code, "label": "phone" })),
+                    super::client::RawRequest::new(
+                        "POST",
+                        "/v1/pair",
+                        Some(serde_json::json!({ "code": code, "label": "phone" })),
+                    ),
+                    super::client::RequestPeer {
+                        host: "thegn-iroh",
+                        token: None,
+                    },
                     std::time::Duration::from_secs(5),
                     64 * 1024,
                 )

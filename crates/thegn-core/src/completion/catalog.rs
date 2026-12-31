@@ -1073,6 +1073,12 @@ pub const CATALOG: &[Slot] = &[
     slot("config set", "key", SourceKind::ConfigKey),
     // --- capability --------------------------------------------------------
     slot("api call", "cap", SourceKind::Capability),
+    // The caller's own random token: nothing to enumerate.
+    slot(
+        "api call",
+        "idempotency_key",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     slot(
         "creds show",
         "name",

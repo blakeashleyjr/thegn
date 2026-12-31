@@ -485,7 +485,7 @@ and Surfaces are also test-checked against the capability catalog.
 
 HTTP clients may send an `Idempotency-Key` header with `POST /v1/sessions/{s}/input`. The key must contain 16 to 64 URL-safe characters (`A-Z`, `a-z`, `0-9`, `_` or `-`); otherwise the request returns `400`. Keys are scoped to the pairing, session and key value. The daemon keeps at most 1,000 keys in memory for 10 minutes, dropping the oldest key when full; a daemon restart clears this cache. Local Unix peers share the `local` pairing key space.
 
-Repeating a key with the same HTTP request body returns the first response without dispatching again, including when that response is an API error. Reusing it with a different HTTP request body returns `409`. A concurrent retry waits for the first request and receives its response. A cancelled request releases its reservation so a later retry can dispatch. Requests without the header behave as before. The dedicated Lead listener performs a non-writing session authorization check before returning a cached response. This header is supported over HTTP only; CLI and MCP clients do not send it. Browser preflight allows `Idempotency-Key` when the request origin is configured.
+Repeating a key with the same HTTP request body returns the first response without dispatching again, including when that response is an API error. Reusing it with a different HTTP request body returns `409`. A concurrent retry waits for the first request and receives its response. A cancelled request releases its reservation so a later retry can dispatch. Requests without the header behave as before. The dedicated Lead listener performs a non-writing session authorization check before returning a cached response. `thegn api call sessions.input --idempotency-key <key>` sends the header after checking the key locally; other CLI verbs and MCP clients do not send it. Browser preflight allows `Idempotency-Key` when the request origin is configured.
 
 ### Rows behind the TUI's own actions
 
@@ -1235,6 +1235,13 @@ A mutating request marked `by-key` in `test/mutating-verbs.tsv` honours an
 repeated header is `400 bad_request`, never ignored). The daemon advertises the
 `idempotency.v1` feature in the HTTP `Hello`; without the header behaviour is
 unchanged.
+
+`thegn api call <cap> --idempotency-key <key>` sends the header on every
+transport. The CLI checks the key first, with the 16 to 64 character rule for
+`sessions.input` and the rule above otherwise, and refuses the flag for a
+capability that is not `by-key`, both before it connects. It never generates a
+key: the caller keeps it and repeats the same call with it when the outcome is
+unknown.
 
 The key is looked up only after authentication and is scoped to the caller's
 principal (`t:<pairing id>`, or `local` for a same-uid unix peer), so one

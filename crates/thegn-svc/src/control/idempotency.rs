@@ -9,6 +9,12 @@ use tokio::sync::watch;
 
 /// How long a completed input key remains available for replay.
 pub const INPUT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
+/// Shortest accepted input key.
+// mechanism: part of the published `sessions.input` key format
+pub const INPUT_KEY_MIN_LEN: usize = 16;
+/// Longest accepted input key.
+// mechanism: part of the published `sessions.input` key format
+pub const INPUT_KEY_MAX_LEN: usize = 64;
 /// Maximum number of input keys retained by one daemon.
 pub const INPUT_IDEMPOTENCY_CAP: usize = 1_000;
 
@@ -97,7 +103,7 @@ impl Drop for Reservation {
 
 /// Check that a key has the accepted length and URL-safe character set.
 pub fn valid_key(key: &str) -> bool {
-    (16..=64).contains(&key.len())
+    (INPUT_KEY_MIN_LEN..=INPUT_KEY_MAX_LEN).contains(&key.len())
         && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))

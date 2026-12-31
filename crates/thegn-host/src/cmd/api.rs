@@ -6,7 +6,7 @@
 //! - `schema` — the committed control wire schema (`docs/api/control-v1.json`,
 //!   pinned by `thegn-svc`'s snapshot test): types + `(cap, method, path)`
 //!   routes.
-//! - `call <cap> [--params '<json>'] [--json]` — resolve the capability's
+//! - `call <cap> [--params '<json>'] [--idempotency-key <key>] [--json]` — resolve the capability's
 //!   HTTP route from the `API_CALLS` table and perform it over the control
 //!   socket. The raw capability value is printed by default; `--json` wraps it
 //!   with the verified daemon identity. No per-verb client code: a newly routed
@@ -56,6 +56,13 @@ pub enum Action {
         /// JSON object of parameters (path placeholders + body/query).
         #[arg(long)]
         params: Option<String>,
+        /// Send this key so the call can be retried without running twice. If
+        /// the outcome is unknown (timeout, lost connection), repeat the exact
+        /// call with the same key; use a new key for a new operation. 22 to 32
+        /// characters from A-Z, a-z, 0-9, `_` and `-` (16 to 64 for
+        /// `sessions.input`). Refused for a capability that is not keyed.
+        #[arg(long, value_name = "KEY", allow_hyphen_values = true)]
+        idempotency_key: Option<String>,
         /// Include the daemon instance alongside the result.
         #[arg(long)]
         json: bool,
@@ -67,7 +74,18 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
         Action::List { json } => list(json),
         Action::Coverage { json } => coverage(json),
         Action::Schema => print_schema(),
-        Action::Call { cap, params, json } => call(cfg, &cap, params.as_deref(), json),
+        Action::Call {
+            cap,
+            params,
+            idempotency_key,
+            json,
+        } => call(
+            cfg,
+            &cap,
+            params.as_deref(),
+            idempotency_key.as_deref(),
+            json,
+        ),
     }
 }
 
@@ -395,6 +413,7 @@ async fn perform_call(
     client: &thegn_svc::control::client::ControlClient,
     cap: &str,
     params: Option<&str>,
+    idempotency_key: Option<&str>,
 ) -> Result<serde_json::Value> {
     let params: serde_json::Map<String, serde_json::Value> = match params {
         None => Default::default(),
@@ -408,26 +427,41 @@ async fn perform_call(
     // command inbox — one dispatch spine, never two.
     let (method, path, body) =
         thegn_svc::control::routes::build_call(cap, params).map_err(|e| anyhow::anyhow!(e))?;
-    client.call_raw(method, &path, body).await
+    client
+        .call_raw_keyed(method, &path, body, idempotency_key)
+        .await
 }
 
 async fn call_output(
     cfg: &Config,
     cap: &str,
     params: Option<&str>,
+    idempotency_key: Option<&str>,
     json: bool,
 ) -> Result<serde_json::Value> {
     guard_host_owned(cap, std::env::var_os("THEGN_SANDBOX").is_some())?;
+    // Before connecting: the daemon ignores a key on an unkeyed capability, so
+    // sending it would promise a safe retry that does not exist.
+    if let Some(key) = idempotency_key {
+        thegn_svc::control::routes::check_idempotency_key(cap, key)
+            .map_err(|e| anyhow::anyhow!(e))?;
+    }
     let (client, instance) = super::session::connect_with_identity(cfg).await?;
-    let out = perform_call(&client, cap, params).await?;
+    let out = perform_call(&client, cap, params, idempotency_key).await?;
     Ok(format_call_output(instance, out, json))
 }
 
-fn call(cfg: &Config, cap: &str, params: Option<&str>, json: bool) -> Result<()> {
+fn call(
+    cfg: &Config,
+    cap: &str,
+    params: Option<&str>,
+    idempotency_key: Option<&str>,
+    json: bool,
+) -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let output = rt.block_on(call_output(cfg, cap, params, json))?;
+    let output = rt.block_on(call_output(cfg, cap, params, idempotency_key, json))?;
     super::emit_json(&output)
 }
 
@@ -581,7 +615,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let mismatch = call_output(&mismatch_config, "sessions.list", None, true)
+        let mismatch = call_output(&mismatch_config, "sessions.list", None, None, true)
             .await
             .unwrap_err();
         let stderr = crate::user_error_message(&mismatch);
@@ -613,7 +647,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let reply = call_output(&matching_config, "sessions.list", None, true)
+        let reply = call_output(&matching_config, "sessions.list", None, None, true)
             .await
             .unwrap();
         assert_eq!(reply["instance"]["state_scope"], scope);
@@ -622,6 +656,126 @@ mod tests {
         assert_eq!(matching_scope_requests.load(Ordering::SeqCst), 1);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
         matching_server.abort();
+    }
+
+    #[cfg(unix)]
+    struct KeyRecordingDaemon {
+        /// Every request that arrived, the identity probe included.
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// The key each `worktrees.create` carried.
+        keys: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    /// Serve the identity probe and `worktrees.create` on `socket`.
+    #[cfg(unix)]
+    fn key_recording_daemon(socket: &std::path::Path) -> KeyRecordingDaemon {
+        use axum::{
+            Json, Router,
+            http::HeaderMap,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex, atomic::AtomicUsize, atomic::Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let scope = crate::daemon::scope_aliases()[0].clone();
+        let channel = crate::channel_state::current().as_str();
+        let count = requests.clone();
+        let seen = keys.clone();
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async { Json(serde_json::json!({ "ok": true })) }),
+            )
+            .route(
+                "/daemon/scope",
+                get(move || async move {
+                    Json(serde_json::json!({ "scope": scope, "channel": channel }))
+                }),
+            )
+            .route(
+                "/v1/worktrees",
+                post(move |headers: HeaderMap| async move {
+                    seen.lock().unwrap().push(
+                        headers
+                            .get("idempotency-key")
+                            .map(|value| value.to_str().unwrap().to_owned()),
+                    );
+                    Json(serde_json::json!({ "branch": "feature-a" }))
+                }),
+            )
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    next.run(request)
+                },
+            ));
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                thegn_svc::ipc::IpcListener::Unix(listener),
+                app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+            )
+            .await
+            .unwrap();
+        });
+        KeyRecordingDaemon {
+            requests,
+            keys,
+            server,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_call_checks_the_idempotency_key_before_connecting_and_then_sends_it() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[],
+            &["THEGN_CONTROL_ADDR", "THEGN_CONTROL_TOKEN", "THEGN_SANDBOX"],
+        );
+        let socket = temp.path().join("keys.sock");
+        let KeyRecordingDaemon {
+            requests,
+            keys,
+            server,
+        } = key_recording_daemon(&socket);
+        let config = Config {
+            daemon: thegn_core::config::DaemonConfig {
+                socket: socket.display().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let key = "AbCdEfGhIjKlMnOpQrStUv";
+        let params = Some(r#"{"branch":"feature-a","repo":"/r"}"#);
+
+        // (capability, key, what the refusal must say)
+        for (cap, bad, want) in [
+            ("worktrees.create", "too-short", "22 to 32"),
+            ("worktrees.create", "not/url/safe/characters", "22 to 32"),
+            ("sessions.input", "too-short", "16 to 64"),
+            ("worktrees.list", key, "does not accept"),
+        ] {
+            let error = call_output(&config, cap, None, Some(bad), false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(cap), "{error}");
+            assert!(error.contains(want), "{error}");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "refused locally");
+
+        for sent in [Some(key), None] {
+            call_output(&config, "worktrees.create", params, sent, false)
+                .await
+                .unwrap();
+        }
+        assert_eq!(*keys.lock().unwrap(), [Some(key.to_owned()), None]);
+        server.abort();
     }
 
     #[test]

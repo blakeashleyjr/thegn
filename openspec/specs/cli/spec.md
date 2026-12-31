@@ -494,6 +494,32 @@ state-scope identity alongside the capability result.
 - **THEN** its JSON object includes `instance.channel`,
   `instance.state_scope` and `result`
 
+### Requirement: Generic API calls accept a caller-chosen idempotency key
+
+`thegn api call` SHALL accept `--idempotency-key <key>` and send it as the
+`Idempotency-Key` header on every control transport. It SHALL NOT send the header
+without the flag and SHALL NOT generate a key. Before connecting, it SHALL refuse
+a capability that is not keyed, naming the capability, and a key outside the
+capability's rule: 16 to 64 URL-safe characters for `sessions.input`, 22 to 32
+for every other keyed capability.
+
+#### Scenario: A create is retried with the same key
+
+- **WHEN** `thegn api call worktrees.create` is run twice with the same
+  parameters and the same `--idempotency-key`
+- **THEN** the daemon creates one worktree and both calls print the same reply
+
+#### Scenario: The capability is not keyed
+
+- **WHEN** `--idempotency-key` is given with `worktrees.list`
+- **THEN** the CLI names the capability in its refusal and opens no connection
+
+#### Scenario: The key is malformed
+
+- **WHEN** `--idempotency-key` is given a key outside the capability's rule
+- **THEN** the CLI states the accepted length and characters and opens no
+  connection
+
 ### Requirement: Agent orchestration is drivable from the CLI
 
 thegn SHALL expose the orchestration loop headlessly: `session open` launches a

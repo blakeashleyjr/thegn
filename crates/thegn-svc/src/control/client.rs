@@ -1165,8 +1165,8 @@ impl ControlClient {
 
     /// Long deadline and the large-body cap, for CI logs and previews.
     async fn request_large(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-        self.request_sized(method, path, body, Deadline::Long, true)
-            .await
+        let request = RawRequest::new(method, path, body);
+        self.request_sized(request, Deadline::Long, true).await
     }
 
     async fn request_with(
@@ -1176,15 +1176,13 @@ impl ControlClient {
         body: Option<Value>,
         deadline: Deadline,
     ) -> Result<Value> {
-        self.request_sized(method, path, body, deadline, false)
-            .await
+        let request = RawRequest::new(method, path, body);
+        self.request_sized(request, deadline, false).await
     }
 
     async fn request_sized(
         &self,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
+        request: RawRequest<'_>,
         deadline: Deadline,
         large: bool,
     ) -> Result<Value> {
@@ -1194,7 +1192,7 @@ impl ControlClient {
             Deadline::After(d) => Some(d),
             Deadline::Unbounded => None,
         };
-        let exchange = self.exchange(method, path, body, self.body_cap(large));
+        let exchange = self.exchange(request, self.body_cap(large));
         let (status, value) = match total {
             Some(total) => bounded(total, ControlBoundError::RequestTimeout, exchange).await?,
             None => exchange.await?,
@@ -1211,13 +1209,7 @@ impl ControlClient {
     }
 
     /// Connect, send one request and read the capped response.
-    async fn exchange(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
-        max: usize,
-    ) -> Result<(u16, Value)> {
+    async fn exchange(&self, request: RawRequest<'_>, max: usize) -> Result<(u16, Value)> {
         let connect = self.limits.connect_timeout;
         match &self.addr {
             ControlAddr::Unix(sock) => {
@@ -1233,7 +1225,7 @@ impl ControlClient {
                     host: "thegn-daemon",
                     token: self.token(),
                 };
-                send_request(stream, method, path, peer, body, connect, max).await
+                send_request(stream, request, peer, connect, max).await
             }
             ControlAddr::Tcp { addr, .. } => {
                 let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -1250,7 +1242,7 @@ impl ControlClient {
                     host: addr,
                     token: self.token(),
                 };
-                send_request(stream, method, path, peer, body, connect, max).await
+                send_request(stream, request, peer, connect, max).await
             }
             ControlAddr::HttpOrigin { origin, token } => {
                 let client = self
@@ -1260,7 +1252,7 @@ impl ControlClient {
                 let client = client
                     .as_ref()
                     .map_err(|error| anyhow::Error::new(*error))?;
-                send_origin_request(client, origin, token, method, path, body, max).await
+                send_origin_request(client, origin, token, request, max).await
             }
             #[cfg(feature = "iroh")]
             ControlAddr::Iroh { .. } => {
@@ -1272,7 +1264,7 @@ impl ControlClient {
                     self.iroh_stream(StreamClass::Unary),
                 )
                 .await?;
-                send_request(stream, method, path, self.iroh_peer(), body, connect, max).await
+                send_request(stream, request, self.iroh_peer(), connect, max).await
             }
         }
     }
@@ -1287,6 +1279,26 @@ impl ControlClient {
     /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
     /// ([`ControlRequestError`]; redirects are refused).
     pub async fn call_raw(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+        self.call_raw_keyed(method, path, body, None).await
+    }
+
+    /// [`call_raw`](Self::call_raw) carrying an `Idempotency-Key`, so the same
+    /// call can be repeated with the same key when its outcome is unknown.
+    /// `None` sends no header. The key is sent as given: check it first with
+    /// [`routes::check_idempotency_key`](super::routes::check_idempotency_key),
+    /// because the daemon ignores a key on a capability that is not keyed.
+    ///
+    /// # Errors
+    ///
+    /// As [`call_raw`](Self::call_raw); also when the key is not a valid header
+    /// value.
+    pub async fn call_raw_keyed(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value> {
         // `sessions.wait` is a long-poll; derive its budget from the body.
         let http_origin = match &self.addr {
             ControlAddr::HttpOrigin { origin, .. } => Some(origin.as_str()),
@@ -1305,7 +1317,11 @@ impl ControlClient {
         } else {
             Vec::new()
         };
-        let response = self.request_with(method, path, body, deadline).await?;
+        let request = RawRequest {
+            idempotency_key,
+            ..RawRequest::new(method, path, body)
+        };
+        let response = self.request_sized(request, deadline, false).await?;
         if sent.is_empty() {
             return Ok(response);
         }
@@ -1361,10 +1377,8 @@ impl ControlClient {
                 .await?;
                 let (status, value) = send_request(
                     stream,
-                    "GET",
-                    "/v1/me",
+                    RawRequest::new("GET", "/v1/me", None),
                     self.iroh_peer(),
-                    None,
                     connect,
                     self.body_cap(false),
                 )
@@ -3394,15 +3408,22 @@ async fn send_origin_request(
     client: &reqwest::Client,
     origin: &str,
     token: &str,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
+    request: RawRequest<'_>,
     max_body: usize,
 ) -> Result<(u16, Value)> {
+    let RawRequest {
+        method,
+        path,
+        body,
+        idempotency_key,
+    } = request;
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .with_context(|| format!("invalid control HTTP method {method:?}"))?;
     let url = origin_request_url(origin, path)?;
     let mut request = client.request(method, url).bearer_auth(token);
+    if let Some(key) = idempotency_key {
+        request = request.header(IDEMPOTENCY_KEY_HEADER, key);
+    }
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -3446,6 +3467,29 @@ async fn send_origin_request(
     }
     let value = parse_response_body(status, content_type.as_deref(), &bytes)?;
     Ok((status, value))
+}
+
+/// The header a retryable mutation carries its key in.
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+/// What one raw request asks for, whichever transport carries it.
+pub(super) struct RawRequest<'a> {
+    pub(super) method: &'a str,
+    pub(super) path: &'a str,
+    pub(super) body: Option<Value>,
+    pub(super) idempotency_key: Option<&'a str>,
+}
+
+impl<'a> RawRequest<'a> {
+    /// A request without an idempotency key.
+    pub(super) fn new(method: &'a str, path: &'a str, body: Option<Value>) -> Self {
+        Self {
+            method,
+            path,
+            body,
+            idempotency_key: None,
+        }
+    }
 }
 
 /// Who one raw request is addressed to: the `Host` it names and the bearer
@@ -3609,16 +3653,20 @@ fn client_relay_mode(
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
 pub(super) async fn send_request<S>(
     stream: S,
-    method: &str,
-    path: &str,
+    request: RawRequest<'_>,
     peer: RequestPeer<'_>,
-    body: Option<Value>,
     handshake_timeout: Duration,
     max_body: usize,
 ) -> Result<(u16, Value)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let RawRequest {
+        method,
+        path,
+        body,
+        idempotency_key,
+    } = request;
     let io = hyper_util::rt::TokioIo::new(stream);
     let (mut sender, conn) = bounded(
         handshake_timeout,
@@ -3642,6 +3690,9 @@ where
         .header(hyper::header::HOST, peer.host);
     if let Some(t) = peer.token {
         req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if let Some(key) = idempotency_key {
+        req = req.header(IDEMPOTENCY_KEY_HEADER, key);
     }
     let req = match body {
         Some(v) => req
@@ -6970,6 +7021,77 @@ mod tests {
                 .with_limits(tiny_limits());
             let err = client.health().await.unwrap_err();
             assert_eq!(bound_of(&err), Some(ControlBoundError::RequestTimeout));
+        }
+    }
+
+    /// The request head `client` sends for one keyed or unkeyed raw call.
+    async fn raw_call_head<S>(mut stream: S) -> String
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut head = Vec::new();
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut chunk = [0u8; 512];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "client closed before complete request headers");
+            head.extend_from_slice(&chunk[..n]);
+        }
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&head).to_ascii_lowercase()
+    }
+
+    fn assert_key_header(head: &str, key: Option<&str>, transport: &str) {
+        let sent: Vec<&str> = head
+            .lines()
+            .filter_map(|line| line.strip_prefix("idempotency-key:"))
+            .map(str::trim)
+            .collect();
+        let want: Vec<String> = key.iter().map(|k| k.to_ascii_lowercase()).collect();
+        assert_eq!(sent, want, "{transport}: {head}");
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_header_is_sent_only_when_given_on_tcp_and_origin() {
+        for key in [Some("AbCdEfGhIjKlMnOpQrStUv"), None] {
+            for (index, transport) in ["tcp", "origin"].into_iter().enumerate() {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client = clients(listener.local_addr().unwrap())[index].clone();
+                let server = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    raw_call_head(stream).await
+                });
+                client
+                    .call_raw_keyed("POST", "/v1/worktrees", None, key)
+                    .await
+                    .unwrap();
+                assert_key_header(&server.await.unwrap(), key, transport);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idempotency_key_header_is_sent_only_when_given_on_the_unix_socket() {
+        for key in [Some("AbCdEfGhIjKlMnOpQrStUv"), None] {
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("control.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                raw_call_head(stream).await
+            });
+            ControlClient::new(ControlAddr::Unix(socket))
+                .call_raw_keyed("POST", "/v1/worktrees", None, key)
+                .await
+                .unwrap();
+            assert_key_header(&server.await.unwrap(), key, "unix");
         }
     }
 

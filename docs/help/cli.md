@@ -181,13 +181,27 @@ Relay mode (`serve --iroh-relay`) is dev-channel only until M-POL-15; see
 
 `thegn api` is the capability catalog as a client: `api list` prints every
 capability (scope, surfaces), `api schema` the control wire contract, and
-`api call <cap> [--params '{…}'] [--json]` calls a nonstreaming HTTP capability
+`api call <cap> [--params '{…}'] [--idempotency-key KEY] [--json]` calls a nonstreaming HTTP capability
 over the control socket. `--params` takes a JSON object. Streaming routes such as
 `sessions.attach` cannot be called this way; use their streaming client. By
 default, the command prints the capability value unchanged. Add `--json` to
 wrap it in `result` and identify the daemon in `instance`, with its release
 `channel` and opaque `state_scope` when reported. Local calls refuse a daemon
 whose reported channel differs from this CLI.
+Add `--idempotency-key KEY` to a call that must not run twice, such as
+`worktrees.create`. If the outcome is unknown (a timeout, a lost connection or an
+interrupted command), repeat the exact command with the same key: the daemon
+returns the first reply instead of running it again. Use a new key for each new
+operation; thegn never makes one for you. A key is 22 to 32 characters from
+`A-Z`, `a-z`, `0-9`, `_` and `-` (`openssl rand -hex 16` prints one), or 16 to 64
+for `sessions.input`. The daemon remembers a key for 24 hours, or 10 minutes for
+`sessions.input`, whose keys also do not survive a daemon restart.
+`in_progress` means the first call is still running: wait, then repeat it with
+the same key. `outcome_unknown` means the daemon cannot tell whether it ran, and
+`already_applied` means it ran but its reply was not kept: inspect the state
+first. Capabilities that do not take a key refuse the flag before connecting. An
+older daemon ignores the key: check that `thegn api call hello` lists
+`idempotency.v1` in `features`.
 For `issues.comment` and `issues.update`, include `account` and, when needed,
 `repo` in `--params` to select the configured tracker account and repo overlay;
 the client sends both in the route's query string on the POST request.
