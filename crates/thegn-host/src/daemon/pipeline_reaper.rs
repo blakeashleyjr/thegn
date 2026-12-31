@@ -282,7 +282,7 @@ fn reap_stale_spawning(
         Ok(db) => match db.spawning_run_refs(now_ms.saturating_sub(stale_ms)) {
             Ok(c) => c,
             Err(e) => {
-                tracing::debug!(target: "thegn::pipeline", error = %e, "stale-spawning read failed");
+                tracing::warn!(target: "thegn::pipeline", error = %e, "stale-spawning read failed");
                 return;
             }
         },
@@ -1254,6 +1254,50 @@ mod tests {
             "{note}"
         );
         assert!(note.contains(" --resume native-1 "), "{note}");
+    }
+
+    #[test]
+    fn an_undecodable_spawning_row_does_not_block_parking_the_others() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let ids = ["before.md", "bad.md", "after.md"].map(|artifact| {
+            let id = row(&db, &wt, artifact);
+            db.update_dispatch_status(id, AgentDispatchStatus::Spawning)
+                .unwrap();
+            id
+        });
+        let raw = rusqlite::Connection::open(dir.path().join("thegn.db")).unwrap();
+        raw.execute(
+            "UPDATE agent_dispatches SET issue_id=X'FF00' WHERE id=?1",
+            [ids[1]],
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(db));
+        reap_stale_spawning(
+            &shared,
+            thegn_core::util::now_ms() + 700_000,
+            600_000,
+            &std::collections::HashSet::new(),
+            &|| Some(Vec::new()),
+        );
+        assert_eq!(
+            status_of(&shared, ids[0]),
+            AgentDispatchStatus::WaitingHuman
+        );
+        assert_eq!(
+            status_of(&shared, ids[2]),
+            AgentDispatchStatus::WaitingHuman
+        );
+        let bad: String = raw
+            .query_row(
+                "SELECT status FROM agent_dispatches WHERE id=?1",
+                [ids[1]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad, "spawning");
     }
 
     #[test]

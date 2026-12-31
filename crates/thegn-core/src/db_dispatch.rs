@@ -3296,21 +3296,22 @@ impl Db {
              WHERE status=?1 AND COALESCE(task_kind,'') <> 'cloud_worker' \
                AND COALESCE(status_changed_at_ms, dispatched_at_ms) < ?2",
         )?;
-        let rows = stmt.query_map(
-            rusqlite::params![AgentDispatchStatus::Spawning.as_str(), cutoff_ms],
-            |r| {
-                Ok((
-                    crate::issue::DispatchRunRef {
-                        id: r.get(0)?,
-                        issue_id: r.get(1)?,
-                        session_id: r.get(2)?,
-                        run_gen: r.get(3)?,
-                    },
-                    r.get(4)?,
-                ))
-            },
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let rows = stmt.query(rusqlite::params![
+            AgentDispatchStatus::Spawning.as_str(),
+            cutoff_ms
+        ])?;
+        // One bad row must not keep every other abandoned launch in its slot.
+        crate::db_workspace::collect_decodable("spawning_run_refs", rows, |r| {
+            Ok((
+                crate::issue::DispatchRunRef {
+                    id: r.get(0)?,
+                    issue_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    run_gen: r.get(3)?,
+                },
+                r.get(4)?,
+            ))
+        })
     }
 
     /// Record the harness-native conversation id of the run `run` identifies.

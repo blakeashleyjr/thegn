@@ -273,6 +273,12 @@ supervisor closes it — exiting is not the same as being reconciled.
 'worker session is gone'` for an operator who has confirmed the session is
   gone
 
+#### Scenario: One undecodable spawning row does not block the stale-launch pass
+
+- **WHEN** the daemon looks for abandoned `spawning` rows and one of them cannot
+  be decoded
+- **THEN** it logs a warning for that row and still parks the other stale rows
+
 ### Requirement: Creating a dispatch is one atomic, checkable step
 
 thegn SHALL offer a claim operation that decides whether a dispatch may be

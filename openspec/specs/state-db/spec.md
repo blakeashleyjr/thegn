@@ -431,6 +431,13 @@ The persisted layout SHALL model tabs as belonging to worktree groups (one group
 - **THEN** the host clears the persisted active group pointer while preserving
   other session state
 
+#### Scenario: An undecodable layout row is logged and skipped
+
+- **WHEN** one persisted group or tab row cannot be decoded
+- **THEN** the remaining rows load and one warning names the query and the
+  decode error, without any row content such as pane commands or scrollback
+- **AND** an error from the query itself is returned rather than skipped
+
 ### Requirement: Per-pane scrollback is captured on snapshot and repainted on restore
 
 thegn SHALL capture a bounded tail of each pane's scrollback when a session is

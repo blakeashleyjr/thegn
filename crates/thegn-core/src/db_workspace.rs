@@ -12,6 +12,32 @@ use crate::util;
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
 
+/// Collect the rows `decode` accepts, logging a warning for each one it
+/// rejects so a single malformed row cannot hide the others. An error from
+/// stepping the query itself is returned, never treated as a bad row.
+///
+/// The warning carries only `query` and the decode error (column and type):
+/// rows can hold pane commands and scrollback, which must not reach the log.
+pub(crate) fn collect_decodable<T>(
+    query: &'static str,
+    mut rows: rusqlite::Rows<'_>,
+    mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        match decode(row) {
+            Ok(value) => out.push(value),
+            Err(error) => tracing::warn!(
+                target: "thegn::db",
+                query,
+                %error,
+                "skipping an undecodable database row"
+            ),
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) const ORPHAN_CACHE_SWEEP_MAX_KEYS: usize = 1024;
 
 const WORKTREE_RECORD_COLUMNS: &str = "worktree, COALESCE(branch,''), COALESCE(agent,''), COALESCE(created_at,0), COALESCE(repo_path,''), COALESCE(tab_name,''), session_name, location, position, sandbox_backend, observed_backend, folder_id, env_name, sandbox_profile";
@@ -1458,7 +1484,11 @@ impl WorkspaceStore for Db {
             "SELECT name, kind, worktree, ordinal, active_tab
                FROM tab_groups WHERE session_name=?1 ORDER BY ordinal",
         )?;
-        let rows = stmt.query_map(params![session], |r| {
+        let rows = stmt.query(params![session])?;
+        // Skip an undecodable legacy row rather than failing the whole session:
+        // startup falls back to an empty session on a resurrect error and then
+        // persists it, clearing the surviving layout rows.
+        collect_decodable("groups_for_session", rows, |r| {
             Ok(crate::models::TabGroupRow {
                 name: r.get(0)?,
                 kind: r.get(1)?,
@@ -1466,11 +1496,7 @@ impl WorkspaceStore for Db {
                 ordinal: r.get::<_, Option<i64>>(3)?.unwrap_or(0),
                 active_tab: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
             })
-        })?;
-        // Skip an undecodable legacy row rather than failing the whole session:
-        // startup falls back to an empty session on a resurrect error and then
-        // persists it, clearing the surviving layout rows.
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        })
     }
 
     /// All persisted tabs for every group in a session, ordered (group, tab).
@@ -1479,7 +1505,9 @@ impl WorkspaceStore for Db {
             "SELECT group_name, ordinal, title, pane_tree, focused_pane, pane_cwds, pane_cmds, pane_sessions, scrollback_snapshot
                FROM group_tabs WHERE session_name=?1 ORDER BY group_name, ordinal",
         )?;
-        let rows = stmt.query_map(params![session], |r| {
+        let rows = stmt.query(params![session])?;
+        // Same: keep the rest of the layout readable when one row is malformed.
+        collect_decodable("group_tabs_for_session", rows, |r| {
             Ok(crate::models::GroupTabRow {
                 group_name: r.get(0)?,
                 ordinal: r.get::<_, Option<i64>>(1)?.unwrap_or(0),
@@ -1491,9 +1519,7 @@ impl WorkspaceStore for Db {
                 pane_sessions: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
                 scrollback_snapshot: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
             })
-        })?;
-        // Same: keep the rest of the layout readable when one row is malformed.
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        })
     }
 
     /// The persisted group row and tabs of the TERMINAL group `name`, plus the
@@ -4439,5 +4465,116 @@ mod tests {
             .execute_batch("ALTER TABLE worktrees RENAME COLUMN agent TO agent_gone")
             .unwrap();
         assert!(db.worktree_agent("/wt/a").is_err());
+    }
+
+    /// Run `f`, returning its result and the WARN-level log it produced.
+    fn capture_warnings<R>(f: impl FnOnce() -> R) -> (R, String) {
+        #[derive(Clone)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = Capture(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        (out, log)
+    }
+
+    #[test]
+    fn an_undecodable_layout_row_is_logged_and_the_others_load() {
+        use crate::store::WorkspaceStore;
+
+        let db = Db::open_memory().unwrap();
+        for (ordinal, name) in ["app/bad", "app/good"].into_iter().enumerate() {
+            db.put_tab_group(
+                "s",
+                &crate::models::TabGroupRow {
+                    name: name.into(),
+                    kind: "branch".into(),
+                    worktree: format!("/wt/{name}"),
+                    ordinal: ordinal as i64,
+                    active_tab: 0,
+                },
+            )
+            .unwrap();
+            db.put_group_tab(
+                "s",
+                &crate::models::GroupTabRow {
+                    group_name: name.into(),
+                    ordinal: 0,
+                    title: "1".into(),
+                    pane_tree: "tree".into(),
+                    focused_pane: 0,
+                    pane_cwds: String::new(),
+                    pane_cmds: "secret-command".into(),
+                    pane_sessions: String::new(),
+                    scrollback_snapshot: "secret-scrollback".into(),
+                },
+            )
+            .unwrap();
+        }
+        db.conn()
+            .execute_batch(
+                "UPDATE tab_groups SET worktree=X'FF00' WHERE name='app/bad';
+                 UPDATE group_tabs SET scrollback_snapshot=CAST(scrollback_snapshot AS BLOB),
+                                       pane_cmds=CAST(pane_cmds AS BLOB)
+                  WHERE group_name='app/bad';",
+            )
+            .unwrap();
+
+        let (groups, log) = capture_warnings(|| db.groups_for_session("s").unwrap());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "app/good");
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(log.contains("groups_for_session"), "{log}");
+
+        let (tabs, log) = capture_warnings(|| db.group_tabs_for_session("s").unwrap());
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].group_name, "app/good");
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(log.contains("group_tabs_for_session"), "{log}");
+        assert!(log.contains("pane_cmds"), "names the column: {log}");
+        assert!(!log.contains("secret"), "row content leaked: {log}");
+
+        // Text that is not UTF-8 fails in the conversion, not the type check.
+        db.conn()
+            .execute(
+                "UPDATE group_tabs SET pane_cmds=CAST(X'7365637265742DFF' AS TEXT)
+                  WHERE group_name='app/bad'",
+                [],
+            )
+            .unwrap();
+        let (tabs, log) = capture_warnings(|| db.group_tabs_for_session("s").unwrap());
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(log.matches("WARN").count(), 1, "{log}");
+        assert!(!log.contains("secret"), "row content leaked: {log}");
+    }
+
+    #[test]
+    fn collect_decodable_returns_an_error_from_the_query_itself() {
+        let db = Db::open_memory().unwrap();
+        // The second row fails while stepping (integer overflow in abs()).
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT 1 UNION ALL SELECT abs(-9223372036854775807 - 1)")
+            .unwrap();
+        let rows = stmt.query([]).unwrap();
+        let (result, log) =
+            capture_warnings(|| super::collect_decodable("probe", rows, |r| r.get::<_, i64>(0)));
+        assert!(result.is_err());
+        assert!(log.is_empty(), "{log}");
     }
 }
