@@ -11,7 +11,6 @@
 //! bearer token on every protected operation.
 
 use anyhow::{Context, Result};
-use axum::serve::Listener as _;
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -290,8 +289,6 @@ async fn serve_with_header_timeout(
     idle_timeout: Duration,
     preauth_timeout: Duration,
 ) -> Result<()> {
-    use axum::serve::Listener as _;
-
     state.local_admin = false;
     state.daemon_euid = None;
     // `serve` hands over a copy of the TCP listener's state, whose Host policy

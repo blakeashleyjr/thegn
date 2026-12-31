@@ -37,7 +37,7 @@ The test `every_transport_produces_the_same_transcript` runs the script over eac
 cargo nextest run -p thegn-client --features iroh-test-relay --test attach_integration conformance::
 ```
 
-CI runs it as part of the `binary(attach_integration)` selection of the `check-features` CI job (`just check-features`, which enables `iroh-test-relay`).
+CI runs it as part of the `binary(attach_integration)` selection of the `check-features` CI job (`just check-features`, which calls `just test-iroh` with `iroh-test-relay` enabled).
 Each run prints the transcript for every transport.
 
 ## Running it against another client implementation

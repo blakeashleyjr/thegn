@@ -871,12 +871,26 @@ release-gate *args:
     cargo clippy --locked -p thegn-host --features iroh --all-targets -- -D warnings
     cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
     just check-host-cross
+    just test-iroh
     just _test-shell
     if [ "$pre_tag" = 1 ]; then
       just serve-tcp-release
     fi
     just smoke
     just release-smoke "$candidate"
+
+# THE-5463: the Iroh process and control tests. Iroh ships in every release, but
+# `just test` runs default features only, so this is the one place these tests
+# run. `check-features` and `release-gate` both call it, and
+# test/justfile-bin-test.sh fails if either stops.
+#
+# The host tests share one invocation: two of the three files are Linux-only, and
+# on the macOS release gate a run that selects no test is an error.
+test-iroh:
+    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(control::iroh::tests::) | test(control::iroh_session::tests::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
+    cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
+    cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
+    cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process --test pair_direct_qr_process --test remote_tui_outage_process
 
 # Feature matrix: every named feature compiles alone and all together, so a
 # feature nobody enables by default (`test-utils`, `profiling`, `standalone`)
@@ -889,12 +903,8 @@ check-features:
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
     cargo clippy -p thegn-client --features iroh-test-relay --all-targets -- -D warnings
     cargo clippy -p thegn-client --features tls --all-targets -- -D warnings
-    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(control::iroh_session::tests::) | test(/^control::tests::.*(iroh|relay|relay_policy|control_address)/)'
-    cargo nextest run -p thegn-client --features iroh -E 'test(iroh_transport::) | binary(views_integration) | binary(attach_integration)'
-    cargo nextest run -p thegn-client --features iroh-test-relay -E 'test(iroh_transport::) | test(invitation::) | binary(views_integration) | binary(attach_integration)'
+    just test-iroh
     cargo nextest run -p thegn-client --features tls -E 'test(platform::)'
-    cargo nextest run -p thegn-host --features iroh --test serve_iroh_relay_process --test pair_direct_qr_process
-    cargo nextest run -p thegn-host --features iroh --test remote_tui_outage_process
     cargo check -p tg-kit --features standalone
 
 # Offline conformance for `thegn plugin preview` and the embedded app-tab PTY conformance (build the host first: `cargo build -p thegn-host`). Not part of `ci`.

@@ -36,7 +36,8 @@ thegn targets Linux, macOS and Windows and every terminal from kitty to a bare `
 ### Requirement: Release candidates pass the shared integration gate
 
 `just release-gate [candidate]` SHALL run clippy for each feature set
-built by the release workflow, all shell legs of `just test`, `just smoke`,
+built by the release workflow, the Iroh process and control tests
+(`just test-iroh`), all shell legs of `just test`, `just smoke`,
 and the release first-run smoke against a candidate built from the checked-out
 commit or supplied by the pre-tag job. The combined lane `integration-check`
 and configured merge-queue gate SHALL use this gate. The Linux and macOS
@@ -45,6 +46,11 @@ pre-tag CI jobs SHALL use this gate with their release candidate.
 #### Scenario: Release-only feature code breaks
 
 - **WHEN** the release-only `iroh` code does not compile cleanly
+- **THEN** `release-gate` fails before integration evidence or a tag is accepted
+
+#### Scenario: An Iroh test regresses
+
+- **WHEN** a test selected by `just test-iroh` fails
 - **THEN** `release-gate` fails before integration evidence or a tag is accepted
 
 #### Scenario: A shell gate regresses

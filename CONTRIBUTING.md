@@ -132,6 +132,9 @@ The heavy gates are full-workspace compiles — don't run them per-edit:
   `origin/main`, and of their dependents; any change outside `crates/` runs
   every test).
 - **Before pushing:** `just test` and `just smoke` (pre-push hooks run these).
+- **After an Iroh change:** `just test-iroh`. `just test` runs default features
+  only; the Iroh process and control tests run here, and `just release-gate` and
+  `just check-features` both call it.
 - **Once, before opening a PR:** `just ci` — fmt-check + lint + build + test +
   coverage + smoke + nix-build. This is the merge gate; save it for the end.
 

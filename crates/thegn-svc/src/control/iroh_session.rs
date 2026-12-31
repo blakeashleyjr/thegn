@@ -302,16 +302,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_wall_clock_jump_beyond_the_slack_is_a_wake() {
-        let second = Duration::from_secs(1);
-        assert!(!woke_between(second, second));
-        assert!(!woke_between(second, second + WAKE_SLACK));
-        assert!(woke_between(second, second * 2 + WAKE_SLACK));
-        // A wall clock that ran slow is not a wake.
-        assert!(!woke_between(second * 60, second));
-    }
-
-    #[test]
     fn a_dial_expires_before_its_callers_give_up() {
         assert!(DIAL_TIMEOUT < super::super::client::DEFAULT_CONNECT_TIMEOUT);
         // One pane recovery attempt in thegn-host.

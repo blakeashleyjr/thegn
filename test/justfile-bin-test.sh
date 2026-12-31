@@ -243,4 +243,17 @@ n="$(cd "$ROOT" && just --show ratchets-all | grep -c 'cargo nextest run' || tru
 ci_header="$(cd "$ROOT" && just --show ci | grep -m1 '^ci:')"
 [[ $ci_header == *sandbox-e2e-db* ]] && fail "ci still depends on sandbox-e2e-db"
 
+# THE-5463: Iroh ships, but the default-feature `just test` never runs its tests.
+# Both gates must call the one recipe that does, as an unconditional step.
+for recipe in release-gate check-features; do
+  body="$(cd "$ROOT" && just --show "$recipe")"
+  grep -Eq '^    just test-iroh$' <<<"$body" ||
+    fail "$recipe no longer calls test-iroh; the Iroh process and control tests would not run"
+done
+iroh_body="$(cd "$ROOT" && just --show test-iroh)"
+for selected in 'test(control::iroh::tests::)' 'control::tests::' \
+  '--test serve_iroh_relay_process' '--test pair_direct_qr_process' '--test remote_tui_outage_process'; do
+  grep -Fq -- "$selected" <<<"$iroh_body" || fail "test-iroh no longer selects $selected"
+done
+
 echo "justfile-bin-test: PASS"
