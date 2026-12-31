@@ -157,7 +157,7 @@ jobs:
       # shallow clone and it is the difference between auditing and pretending to.
       - run: rm -rf target/advisory-dbs
       # Notices drift: fetch first so `cargo metadata --offline` resolves.
-      - run: nix develop --command bash -c "cargo fetch --locked && just third-party-notices-check"
+      - run: nix develop --command bash -c "cargo fetch --locked && cargo fetch --locked --manifest-path gui/Cargo.toml && just third-party-notices-check"
       - run: nix develop --command just deps-audit
   test:
     runs-on: ${{ fromJSON((github.event_name == 'workflow_dispatch' && github.repository == 'blakeashleyjr/thegn' && github.workflow_ref == 'blakeashleyjr/thegn/.github/workflows/ci.yml@refs/heads/main' && github.ref == 'refs/heads/main' && github.workflow_sha == github.sha && vars.CI_RUNNER_ISOLATION_READY == 'true' && vars.CI_RUNNER_APPROVED_ACTOR != '' && github.actor == vars.CI_RUNNER_APPROVED_ACTOR && github.triggering_actor == vars.CI_RUNNER_APPROVED_ACTOR && vars.CI_RUNS_ON) || '["ubuntu-latest"]') }} # yamllint disable-line rule:line-length

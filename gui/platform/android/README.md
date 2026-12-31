@@ -8,6 +8,10 @@ pinned SDK 36, NDK r28, cargo-ndk, JDK 21 and Gradle, then build from this folde
 ./build.sh
 ```
 
+The APK carries `gui/THIRD_PARTY_NOTICES.md` as the asset
+`THIRD_PARTY_NOTICES.md`, and the build fails if that file is missing. Regenerate
+it with `just third-party-notices` after changing `gui/Cargo.lock`.
+
 The app targets SDK 36, so Android 15 and later draw it edge to edge: its
 surface runs under the status bar, the navigation bar and the soft keyboard,
 and neither the manifest nor `adjustResize` changes that. The content rectangle

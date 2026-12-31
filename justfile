@@ -2124,22 +2124,27 @@ test-the429:
 test-the3201:
     python3 -B test/the3201_pre_push_guard.py
 
-# Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --all-features --locked --offline`
-# (commit the result; the release workflow copies it into the release assets).
+# Regenerate THIRD_PARTY_NOTICES.md and gui/THIRD_PARTY_NOTICES.md from
+# `cargo metadata --all-features --locked --offline` (commit the result; the release
+# workflow copies the root one into the release assets, the APK packages the GUI one).
 third-party-notices:
     python3 -B scripts/third_party_notices.py
+    python3 -B scripts/third_party_notices.py --lockfile gui/Cargo.lock
 
-# Same output without cargo: licences come from Cargo.lock plus the extracted crate
+# Same output without cargo: licences come from each Cargo.lock plus the extracted crate
 # manifests in the local cargo registry cache. Use it where `cargo metadata` cannot
 # run; the builder's `just third-party-notices` stays the authoritative run.
 third-party-notices-from-lock:
     python3 -B scripts/third_party_notices.py --from-lock
+    python3 -B scripts/third_party_notices.py --from-lock --lockfile gui/Cargo.lock
 
-# Fail when THIRD_PARTY_NOTICES.md is stale against Cargo.lock (needs cargo and a warm
-# registry cache). Not part of `just test`; the nightly deps-audit job runs it, and the
-# release workflow's completions job runs the same check on the admitted commit.
+# Fail when either notices file is stale against its Cargo.lock (needs cargo and a warm
+# registry cache for both workspaces). Not part of `just test`; the nightly deps-audit
+# job runs it, and the release workflow's completions job runs the root check on the
+# admitted commit.
 third-party-notices-check:
     python3 -B scripts/third_party_notices.py --check
+    python3 -B scripts/third_party_notices.py --check --lockfile gui/Cargo.lock
 
 # Hermetic test for the notices generator; pure Python, no Cargo.
 test-third-party-notices:

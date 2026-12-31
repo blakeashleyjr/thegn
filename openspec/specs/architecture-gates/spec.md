@@ -74,12 +74,30 @@ is uploaded, and SHALL fail on drift, reporting a drift message for exit status
 scheduled dependency audit SHALL run the same check and report drift as a
 failure.
 
+The committed `gui/THIRD_PARTY_NOTICES.md` SHALL match `gui/Cargo.lock` and
+SHALL also list the fonts and other non-Cargo parts of the GUI. The scheduled
+dependency audit SHALL check it with
+`scripts/third_party_notices.py --check --lockfile gui/Cargo.lock`. The Android
+build SHALL package it in the APK as an asset and SHALL fail when it is missing.
+
 #### Scenario: A stale notices file fails the release train
 
 - **WHEN** a crate is added to `Cargo.lock` without regenerating
   `THIRD_PARTY_NOTICES.md`
 - **THEN** the release train fails before upload and the scheduled dependency
   audit fails, each with a drift message
+
+#### Scenario: A stale GUI notices file fails the audit
+
+- **WHEN** a crate is added to `gui/Cargo.lock` without regenerating
+  `gui/THIRD_PARTY_NOTICES.md`
+- **THEN** `just third-party-notices-check` fails with a drift message naming
+  that file
+
+#### Scenario: The Android build needs the GUI notices
+
+- **WHEN** the APK is built and `gui/THIRD_PARTY_NOTICES.md` does not exist
+- **THEN** the build fails instead of producing an APK without notices
 
 #### Scenario: A disallowed license fails the gate
 

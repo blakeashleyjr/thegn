@@ -64,7 +64,8 @@ Each of these is a real dependency of the workspace, not a wish list.
   Only the colours are used.
 
 And the several hundred smaller crates underneath them, every one listed in
-`THIRD_PARTY_NOTICES.md`.
+`THIRD_PARTY_NOTICES.md`. The native client and the Android app have their own
+list, `gui/THIRD_PARTY_NOTICES.md`, which is packaged inside the APK.
 
 ## Inspired by
 

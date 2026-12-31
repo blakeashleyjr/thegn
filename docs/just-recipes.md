@@ -268,9 +268,9 @@ The actual release is driven by RELEASING.md and `.github/workflows/release.yml`
 | `release-package-dry-run`       | `tag`             | Render package-manager inputs from synthetic archives.          | light              | OK      |
 | `release-package-validate`      | `tag assets`      | Validate and render a dir of real archives.                     | light              | OK      |
 | `rehearse-packages`             | `[deb rpm ...]`   | Rehearse deb/rpm in Debian, Ubuntu and Fedora containers.       | light (containers) | OK      |
-| `third-party-notices`           |                   | Regenerate THIRD_PARTY_NOTICES.md.                              | light              | OK      |
+| `third-party-notices`           |                   | Regenerate both notices files.                                  | light              | OK      |
 | `third-party-notices-from-lock` |                   | Regenerate the notices from Cargo.lock without cargo.           | light              | OK      |
-| `third-party-notices-check`     |                   | Fail when the notices are stale.                                | light              | OK      |
+| `third-party-notices-check`     |                   | Fail when either file is stale.                                 | light              | OK      |
 | `config-example`                |                   | Regenerate config.toml.example from its fragments.              | light              | OK      |
 | `macos-app`                     | `[bin dest]`      | Generate the macOS `thegn.app` launcher.                        | light              | OK      |
 | `icons`                         |                   | Re-render the owl icons from `owl.rs`.                          | light              | OK      |

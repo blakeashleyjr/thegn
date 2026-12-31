@@ -224,6 +224,124 @@ class ThirdPartyNoticesTests(unittest.TestCase):
         self.assertEqual(by_name["alacritty_terminal"]["license"], "Apache-2.0")
         self.assertEqual(by_name["termwiz"]["license"], "MIT")
 
+    def test_first_party_path_dependency_outside_the_workspace_is_excluded(self):
+        metadata = fixture_metadata()
+        metadata["packages"].append({
+            "id": "path+file:///w/crates/thegn-term#0.1.0", "name": "thegn-term", "version": "0.1.0",
+            "source": None, "license": "MIT OR Apache-2.0", "repository": None,
+        })
+
+        names = [item["name"] for item in notices.third_party_packages(metadata)]
+
+        self.assertNotIn("thegn-term", names)
+        self.assertIn("termwiz", names)
+
+
+class GuiNoticesTests(unittest.TestCase):
+    LOCKFILE = ROOT / "gui" / "Cargo.lock"
+    OUTPUT = ROOT / "gui" / "THIRD_PARTY_NOTICES.md"
+    # In gui/Cargo.lock and not in the root one.
+    GUI_ONLY = "android-activity"
+
+    @staticmethod
+    def locked(path):
+        packages = notices.tomllib.loads(path.read_text(encoding="utf-8"))["package"]
+        return {package["name"]: package["version"] for package in packages}
+
+    def run_main(self, *argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        # No registry cache: only the lockfile decides which crates are listed.
+        with mock.patch.object(notices, "_registry_dirs", return_value=[]):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                status = notices.main(["--from-lock", "--lockfile", str(self.LOCKFILE), *argv])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_gui_only_package_is_listed_only_in_the_gui_file(self):
+        self.assertNotIn(self.GUI_ONLY, self.locked(ROOT / "Cargo.lock"))
+        entry = f"- `{self.GUI_ONLY}` `{self.locked(self.LOCKFILE)[self.GUI_ONLY]}`, "
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "notices.md"
+            self.assertEqual(self.run_main("--output", str(output))[0], 0)
+            generated = output.read_text(encoding="utf-8")
+
+        self.assertIn(entry, generated)
+        self.assertNotIn("- `thegn-", generated)
+        self.assertIn(entry, self.OUTPUT.read_text(encoding="utf-8"))
+        self.assertNotIn(f"`{self.GUI_ONLY}`", (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8"))
+
+    def test_stale_gui_file_fails_the_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "notices.md"
+            self.assertEqual(self.run_main("--output", str(output))[0], 0)
+            status, stdout, _ = self.run_main("--output", str(output), "--check")
+            self.assertEqual((status, stdout), (0, "gui/THIRD_PARTY_NOTICES.md is up to date\n"))
+
+            current = output.read_text(encoding="utf-8")
+            stale = "".join(
+                line for line in current.splitlines(keepends=True)
+                if not line.startswith(f"- `{self.GUI_ONLY}` ")
+            )
+            self.assertNotEqual(stale, current)
+            output.write_text(stale, encoding="utf-8")
+            status, _, stderr = self.run_main("--output", str(output), "--check")
+
+            self.assertEqual(status, 1)
+            self.assertIn("gui/THIRD_PARTY_NOTICES.md is stale", stderr)
+            self.assertIn(self.GUI_ONLY, stderr)
+            self.assertEqual(output.read_text(encoding="utf-8"), stale)
+
+    def test_the_just_check_covers_both_files(self):
+        justfile = (ROOT / "justfile").read_text(encoding="utf-8")
+        recipe = justfile.split("\nthird-party-notices-check:\n", 1)[1].split("\n\n", 1)[0]
+
+        self.assertEqual(
+            [line.strip() for line in recipe.splitlines()],
+            [
+                "python3 -B scripts/third_party_notices.py --check",
+                "python3 -B scripts/third_party_notices.py --check --lockfile gui/Cargo.lock",
+            ],
+        )
+
+    def test_cargo_metadata_runs_in_the_lockfile_workspace(self):
+        completed = mock.Mock(returncode=0, stdout=json.dumps(fixture_metadata()), stderr="")
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.object(notices.subprocess, "run", return_value=completed) as run:
+                argv = ["--lockfile", str(self.LOCKFILE), "--output", str(Path(temporary) / "notices.md")]
+                self.assertEqual(notices.main(argv), 0)
+
+        self.assertEqual(run.call_args.kwargs["cwd"], ROOT / "gui")
+
+    def test_unknown_lockfile_is_a_usage_error(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(notices.main(["--lockfile", "/nonexistent/Cargo.lock"]), 2)
+        self.assertIn("no authored notices sections", stderr.getvalue())
+
+    def test_every_bundled_font_and_its_licence_are_in_the_committed_file(self):
+        content = self.OUTPUT.read_text(encoding="utf-8")
+        fonts = ROOT / "gui" / "thegn-gfx" / "fonts"
+
+        self.assertTrue(list(fonts.glob("*.ttf")))
+        for font in fonts.glob("*.ttf"):
+            self.assertIn(f"`{font.name}`", content)
+        for line in (fonts / "LICENSE-DejaVu").read_text(encoding="utf-8").splitlines():
+            self.assertIn(line.rstrip(), content)
+        self.assertNotIn("{{include", content)
+        self.assertNotIn("### `UNKNOWN`", content)
+
+    def test_android_build_packages_the_gui_file_as_a_required_input(self):
+        android = ROOT / "gui" / "platform" / "android"
+        gradle = (android / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        path = "../../THIRD_PARTY_NOTICES.md"
+
+        self.assertIn(f'notices.set(rootProject.layout.projectDirectory.file("{path}"))', gradle)
+        self.assertEqual((android / path).resolve(), self.OUTPUT)
+        # A plain @InputFile must exist, so Gradle fails the build without it.
+        self.assertRegex(gradle, r"@get:InputFile\n(?:\s+@get:PathSensitive.*\n)?\s+abstract val notices:")
+        self.assertNotIn("@get:Optional", gradle)
+        self.assertIn("variant.sources.assets?.addGeneratedSourceDirectory(packageNotices", gradle)
+
 
 if __name__ == "__main__":
     unittest.main()
