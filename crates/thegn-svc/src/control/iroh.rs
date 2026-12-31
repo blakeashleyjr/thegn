@@ -780,7 +780,6 @@ mod tests {
     use super::*;
     use axum::serve::Listener;
     use std::future::Future;
-    use tokio::io::AsyncWriteExt;
 
     /// The listener, the daemon-side client and the invitation module name one
     /// ALPN; a drifted copy would make every Iroh dial fail its handshake.
@@ -1009,6 +1008,28 @@ mod tests {
         websocket
     }
 
+    /// Read until the pong for `payload`. The daemon may have queued its own
+    /// frames first, such as the attach snapshot that follows the bootstrap.
+    async fn expect_pong<S>(websocket: &mut tokio_tungstenite::WebSocketStream<S>, payload: &[u8])
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match websocket.next().await.expect("stream stays open").unwrap() {
+                    Message::Pong(pong) => break assert_eq!(&pong[..], payload),
+                    Message::Close(frame) => panic!("stream closed: {frame:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the WebSocket answers a ping");
+    }
+
     #[tokio::test]
     async fn router_serves_websockets_and_http_siblings_on_one_connection() {
         use futures_util::{SinkExt, StreamExt};
@@ -1090,22 +1111,8 @@ mod tests {
             .send(Message::Ping(b"events-sibling".to_vec().into()))
             .await
             .unwrap();
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(2), attach.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-            Message::Pong(_)
-        ));
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(2), events.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-            Message::Pong(_)
-        ));
+        expect_pong(&mut attach, b"attach-sibling").await;
+        expect_pong(&mut events, b"events-sibling").await;
         assert_eq!(connection.remote_id(), server.id());
         drop((attach, events));
         connection.close(0u32.into(), b"test complete");

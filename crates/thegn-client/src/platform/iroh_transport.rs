@@ -77,6 +77,8 @@ pub struct IrohTransport {
     /// `None` only on the transport [`pair`] uses for its one request.
     token: Option<String>,
     relay: IrohRelay,
+    #[cfg(feature = "iroh-test-relay")]
+    trust_test_relay: bool,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
     pub max_response: usize,
@@ -266,12 +268,22 @@ impl IrohTransport {
             secret_key,
             token,
             relay,
+            #[cfg(feature = "iroh-test-relay")]
+            trust_test_relay: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_response: DEFAULT_MAX_RESPONSE,
             probe_timeout: PROBE_TIMEOUT,
             session: Arc::new(tokio::sync::Mutex::new(Session::default())),
         })
+    }
+
+    /// Test only: accept the self-signed certificate of an in-process relay.
+    #[cfg(feature = "iroh-test-relay")]
+    #[must_use]
+    pub fn trust_test_relay(mut self) -> Self {
+        self.trust_test_relay = true;
+        self
     }
 
     /// The host's endpoint id.
@@ -295,10 +307,17 @@ impl IrohTransport {
         use iroh::endpoint::presets::Minimal;
 
         // `Minimal`, not the n0 preset: that would turn on n0 DNS lookup.
-        iroh::Endpoint::builder(Minimal)
+        let builder = iroh::Endpoint::builder(Minimal)
             .secret_key(self.secret_key.clone())
             .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-            .relay_mode(self.relay_mode())
+            .relay_mode(self.relay_mode());
+        #[cfg(feature = "iroh-test-relay")]
+        let builder = if self.trust_test_relay {
+            builder.ca_tls_config(iroh::tls::CaTlsConfig::insecure_skip_verify())
+        } else {
+            builder
+        };
+        builder
             .clear_address_lookup()
             .bind()
             .await
@@ -1127,8 +1146,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_established_websocket_detects_resume_and_reconnects() {
-        use tokio::io::AsyncWriteExt as _;
-
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).unwrap();
         let endpoint = thegn_svc::control::iroh::bind_direct(secret).await.unwrap();
