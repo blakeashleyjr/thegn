@@ -1187,6 +1187,8 @@ mod tests {
                             if send.write_all(response.as_bytes()).await.is_err() {
                                 return;
                             }
+                            // Hold the socket open: dropping `send` would end it.
+                            while let Ok(Some(_)) = recv.read(&mut buf).await {}
                         });
                     }
                 });
