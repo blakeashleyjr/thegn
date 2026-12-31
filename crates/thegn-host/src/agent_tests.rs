@@ -5858,6 +5858,124 @@ fn provision_check_opens_the_state_database_once() {
     );
 }
 
+/// Run [`provision_check`] against a local Sprites API whose listing holds the
+/// worktree's sandbox and whose marker read answers `marker` (a status line and
+/// body), or drops the connection when `None`.
+fn provision_check_with_marker_read(
+    local_marker: bool,
+    marker: Option<&'static str>,
+) -> ProvisionCheck {
+    use std::io::{BufRead, Write};
+
+    let _state = crate::testenv::IsolatedState::with_env(&[(ROUTE_TOKEN_ENV, "tok")]);
+    let (_dir, wt) = record_cloud_worktree();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = sprites_route_cfg();
+    cfg.env.get_mut("cloud").unwrap().provider.api_base =
+        format!("http://{}", listener.local_addr().unwrap());
+    let id = provider_sandbox_name(&cfg, &wt, "cloud").unwrap();
+    if local_marker {
+        crate::provider_workdir::mark_provisioned(&id);
+    }
+
+    let listing = format!(r#"{{"sprites":[{{"name":"{id}"}}],"has_more":false}}"#);
+    let marker_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let served = marker_reads.clone();
+    // Detached: it ends with the test process, blocked in `accept`.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let head: Vec<String> = std::io::BufReader::new(stream.try_clone().unwrap())
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            let reply = if head.first().is_some_and(|line| line.contains("/fs/read")) {
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                marker.map(|status| (status, String::new()))
+            } else {
+                Some(("200 OK", listing.clone()))
+            };
+            if let Some((status, body)) = reply {
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        }
+    });
+
+    let check = provision_check(&cfg, &wt);
+    assert!(
+        marker_reads.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the check must get as far as reading the marker"
+    );
+    check
+}
+
+#[test]
+fn provision_check_missing_marker_is_pending() {
+    assert_eq!(
+        provision_check_with_marker_read(false, Some("404 Not Found")),
+        ProvisionCheck::Pending
+    );
+}
+
+#[test]
+fn provision_check_recreated_bare_sprite_is_pending_despite_the_local_marker() {
+    assert_eq!(
+        provision_check_with_marker_read(true, Some("404 Not Found")),
+        ProvisionCheck::Pending
+    );
+}
+
+#[test]
+fn provision_check_network_error_defers_to_the_local_marker() {
+    for reply in [None, Some("503 Service Unavailable")] {
+        assert_eq!(
+            provision_check_with_marker_read(true, reply),
+            ProvisionCheck::Ready,
+            "{reply:?} with the local marker"
+        );
+        assert_eq!(
+            provision_check_with_marker_read(false, reply),
+            ProvisionCheck::Pending,
+            "{reply:?} without the local marker"
+        );
+    }
+}
+
+#[test]
+fn marker_read_timeout_defers_to_the_local_marker_only_when_missing_is_reported() {
+    let _state = crate::testenv::IsolatedState::new();
+    let timeout = block_on_provider(|| async {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            std::future::pending::<()>(),
+        )
+        .await
+        .map_err(anyhow::Error::from)
+    })
+    .unwrap_err();
+
+    assert_eq!(
+        marker_read_failed("tg-a", true, &timeout),
+        ProvisionCheck::Pending
+    );
+    crate::provider_workdir::mark_provisioned("tg-a");
+    assert_eq!(
+        marker_read_failed("tg-a", true, &timeout),
+        ProvisionCheck::Ready
+    );
+    // An ssh-backed read cannot tell a missing file from a failed one.
+    assert_eq!(
+        marker_read_failed("tg-a", false, &timeout),
+        ProvisionCheck::Pending
+    );
+}
+
 #[test]
 fn clear_native_exec_cooldown_opens_the_state_database_once() {
     use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};

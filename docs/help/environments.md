@@ -1282,7 +1282,10 @@ leaves a checkout in place; otherwise it renames the checkout to
 `.thegn-trash.*` beside it and the host deletes that in the background.
 The provider "provisioned" marker and cached sandbox home
 live in the state dir, so the CLI and daemon agree, and `.thegn-provisioned` is
-excluded from git in remote checkouts. Provisioning fails clearly when Nix is
+excluded from git in remote checkouts. If a Sprites or Vercel sandbox's marker
+cannot be read because of a network error, thegn trusts the local marker instead
+of provisioning again; a marker that is really missing still provisions.
+Provisioning fails clearly when Nix is
 required but did not install, and interrupted Nix builds no longer leave the
 store broken.
 

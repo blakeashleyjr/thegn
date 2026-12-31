@@ -3497,9 +3497,11 @@ pub fn provision_pending(cfg: &Config, worktree: &str) -> bool {
 /// What [`provision_check`] found for a worktree's provider sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvisionCheck {
-    /// Nothing to do: not a provider env, provisioned, or unknown (a list error).
+    /// Nothing to do: not a provider env, provisioned (by the sandbox's marker,
+    /// or by the local one when that read failed), or unknown (a list error).
     Ready,
-    /// Missing, or present but bare (no provision marker).
+    /// Missing, present but bare (no provision marker), or present with an
+    /// unreadable marker and no local provisioned marker.
     Pending,
     /// A Vercel or Fly sandbox that exists but is not running: probing its
     /// marker or provisioning it would buy compute, so it is left parked. Prewarm
@@ -3566,14 +3568,31 @@ pub fn provision_check(cfg: &Config, worktree: &str) -> ProvisionCheck {
             }
             let workdir = crate::provider_workdir::resolve(&envc.provider, &id);
             let marker = thegn_core::envplan::EnvPlan::marker_path(&workdir);
-            if block_on_provider(|| async { provider.read(&id, &marker).await }).is_err() {
-                ProvisionCheck::Pending
-            } else {
-                ProvisionCheck::Ready
+            match block_on_provider(|| async { provider.read(&id, &marker).await }) {
+                Ok(_) => ProvisionCheck::Ready,
+                Err(error) => marker_read_failed(&id, provider.read_reports_missing_file(), &error),
             }
         }
         Err(_) => ProvisionCheck::Ready,
     }
+}
+
+/// Classify a failed provision-marker read of the existing sandbox `id`. A
+/// missing file proves the sandbox is bare, whatever this host recorded. Any
+/// other error (a timeout, a 5xx) proves nothing, so the local provisioned
+/// marker decides. When the provider's read cannot tell the two apart
+/// (`reports_missing` false), every failure still counts as bare.
+fn marker_read_failed(id: &str, reports_missing: bool, error: &anyhow::Error) -> ProvisionCheck {
+    if reports_missing && thegn_svc::provider::is_missing_file(error) {
+        return ProvisionCheck::Pending;
+    }
+    let check = if reports_missing && crate::provider_workdir::is_provisioned_locally(id) {
+        ProvisionCheck::Ready
+    } else {
+        ProvisionCheck::Pending
+    };
+    tracing::warn!(target: "thegn::provider", sandbox = id, ?check, error = %format!("{error:#}"), "could not read the provision marker");
+    check
 }
 
 /// Worktrees the user pinned to the HOST via the failover `ask` modal's "run on

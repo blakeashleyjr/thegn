@@ -230,6 +230,15 @@ impl fmt::Display for ProviderHttpStatusError {
 
 impl StdError for ProviderHttpStatusError {}
 
+/// Whether a failed file read is the provider saying the file does not exist.
+/// Only a typed 404 counts, never a `404` in the message. Meaningful only for a
+/// provider whose [`Provider::read_reports_missing_file`] is true.
+pub fn is_missing_file(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ProviderHttpStatusError>()
+        .is_some_and(|error| error.status == reqwest::StatusCode::NOT_FOUND)
+}
+
 /// A destroy refused because the sprite's creation marker could not settle who
 /// owns it now. Nothing was deleted and the ledger record is kept.
 #[derive(Debug)]
@@ -7428,6 +7437,20 @@ impl Provider {
             .await
     }
 
+    /// Whether a failed [`Self::read`] tells a missing file (see
+    /// [`is_missing_file`]) from any other error. The ssh-backed providers only
+    /// see a failed `cat`, and the rest have no file API.
+    pub fn read_reports_missing_file(&self) -> bool {
+        match self {
+            Provider::Sprites(_) | Provider::Vercel(_) => true,
+            Provider::Vps(_)
+            | Provider::Fly(_)
+            | Provider::Machine0(_)
+            | Provider::Daytona(_)
+            | Provider::Iroh { .. } => false,
+        }
+    }
+
     /// Read a file from the sandbox fs.
     pub async fn read(&self, id: &str, path: &str) -> Result<Vec<u8>> {
         self.files_ops()
@@ -12820,6 +12843,7 @@ mod tests {
                 .map(|error| error.status),
             Some(reqwest::StatusCode::NOT_FOUND)
         );
+        assert!(is_missing_file(&error));
         let requests = server.await.unwrap();
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains("sprites-api-version: 2026-12-01\r\n"));
@@ -12840,6 +12864,7 @@ mod tests {
             .await
             .expect_err("permission errors must remain failures");
         assert!(error.downcast_ref::<ProviderHttpStatusError>().is_none());
+        assert!(!is_missing_file(&error));
         assert!(error.to_string().contains("exited 1"));
         assert_eq!(server.await.unwrap().len(), 1);
     }

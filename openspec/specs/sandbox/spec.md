@@ -4285,6 +4285,28 @@ output, and error descriptors.
 - **WHEN** `thegn env up` runs without a terminal or with `--wait`
 - **THEN** it returns only after every step finished
 
+### Requirement: An unreadable provision marker is not proof of a bare sandbox
+
+When a listed provider sandbox's provision marker cannot be read, thegn SHALL
+treat the sandbox as unprovisioned if the provider reports that the marker does
+not exist, whatever this host recorded. For any other read error thegn SHALL
+log the error and use the local provisioned marker: provisioned when it is set,
+unprovisioned otherwise. A provider whose file read cannot distinguish a
+missing file from another failure SHALL be treated as unprovisioned on any
+failed read.
+
+#### Scenario: A healthy sprite's marker read times out
+
+- **WHEN** the marker read of an existing sprite times out and this host holds
+  its local provisioned marker
+- **THEN** the sprite counts as provisioned and no provisioning screen starts
+
+#### Scenario: A sprite was recreated bare
+
+- **WHEN** the provider reports that the marker file does not exist while this
+  host still holds a local provisioned marker
+- **THEN** the sprite counts as unprovisioned
+
 ### Requirement: Eager provisioning failures release the tab splash owner
 
 When eager worktree provisioning fails, thegn SHALL keep a visible failure on
