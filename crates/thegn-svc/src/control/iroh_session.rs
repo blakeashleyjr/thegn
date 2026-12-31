@@ -300,6 +300,7 @@ fn prioritized(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::stream_class::WAKE_SLACK;
 
     #[test]
     fn a_wall_clock_jump_beyond_the_slack_is_a_wake() {
