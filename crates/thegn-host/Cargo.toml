@@ -118,7 +118,7 @@ chrono-tz.workspace = true
 ignore.workspace = true
 # Pure-Rust SIMD matcher for in-memory list fuzzing (palette/gitui/workspace picker).
 neo_frizbee.workspace = true
-notify = "=9.0.0"
+notify = "=9.0.1"
 reqwest = { workspace = true, features = ["blocking"] }
 # Optional in-process sampling profiler (the `profiling` feature). flamegraph
 # feature emits an SVG directly; protobuf would add pprof output.
